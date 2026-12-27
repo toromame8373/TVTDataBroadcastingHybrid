@@ -110,10 +110,24 @@ EnableHybridcast=1
 | `Html5KeyCodes` / `Html5KeySetValues` | リモコンキーコードの上書き |
 | `BroadcastObjectTypes` | 放送映像objectとして扱うMIMEタイプ |
 | `Html5Debug` | 1でHTML5エンジンのDevToolsとログを有効化 |
+| `Html5MakerId` / `Html5ModelName` / `Html5BrowserVersion` | 受信機情報と既定User-Agentの組み立てに使う値 |
+| `Html5RefusedKeys` | HTML5アプリへ渡さないキー名（カンマ区切り。例: `VK_RED,VK_BLUE`） |
+| `Html5EventMask` | イベント購読マスク（1=即時、2=NPT、4=ESイベント） |
+| `CompanionPort` | 外部端末連携の待ち受けポート（0=無効、既定） |
+| `CompanionBindAddress` | 外部端末連携の待ち受けアドレス（既定 `127.0.0.1`） |
+| `CompanionToken` | 外部端末連携の認証トークン（ループバック以外では必須） |
+| `CompanionDiscovery` | 1で外部端末向けの発見応答を有効化 |
+| `CompanionAdvertiseAddress` | 発見応答で知らせるアドレス |
 
 ### ハイブリッドキャストについて
 
 ハイブリッドキャストのアプリケーションは、放送局のサーバーと通信して提示されます。アプリケーションによっては、実機の受信機と同様に **B-CAS カードのカードID** を参照し、放送局のサーバーで契約状態などを確認します。本プラグインは、挿入されている B-CAS カードのカードIDを標準のスマートカード API で読み取り、受信機として `getIRDID(5)` / `getDeviceIdentifier(5)` で返します（実機と同じ動作です）。契約の確認は放送局側の仕組みに従います。
+
+### 視聴・録画予約と外部端末連携
+
+HTML5アプリケーションからの視聴予約・録画予約（シリーズ予約含む）はプラグイン側に保存され、開始時刻になると選局し、録画予約ではTVTestの録画を開始します。予約はプラグインディレクトリの `reservations.json` に保存されます。
+
+外部端末連携は既定で無効です。`CompanionPort` を設定すると、状態取得（`GET /companion/status`）、メッセージ送信（`POST /companion/message`）、WebSocket（`/companion/ws`、Ping/Pong対応）を受け付けます。メッセージは `{"type":"launch","url":"https://..."}`、`{"type":"tune",...}`、`{"type":"key","name":"VK_ENTER"}` のほか、任意の `type` をHTML5アプリケーションへ中継します。ループバック以外で待ち受ける場合は `CompanionToken` が必須で、`Authorization: Bearer <token>` または `X-Companion-Token` ヘッダーで認証します。
 
 ### BS4K
 

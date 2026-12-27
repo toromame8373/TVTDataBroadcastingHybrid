@@ -3,6 +3,7 @@ import { BMLBrowser, BMLBrowserFontFace, EPG, Indicator, IP, InputApplication, I
 import { decodeTS } from "web-bml/ts";
 import { CaptionPlayer } from "./caption_player";
 import { AITControlledAppHost, Html5AIT, Html5Application } from "./ait_controlled_app";
+import { fontStacks, makeReservation, normalizeReservations, parseEventReference, removeReservation, sameReservationTarget, upsertReservation, type Reservation } from "./receiver_features";
 
 declare global {
     interface Window {
@@ -83,9 +84,9 @@ const videoContainer = browserElement.querySelector(".arib-video-container") as 
 // BML文書が入る要素
 const contentElement = browserElement.querySelector(".data-broadcasting-browser-content") as HTMLElement;
 // BML用フォント
-const roundGothic: BMLBrowserFontFace = { source: "url('../dist/KosugiMaru-Regular.woff2'), local('MS Gothic')" };
-const boldRoundGothic: BMLBrowserFontFace = { source: "url('../dist/KosugiMaru-Bold.woff2'), local('MS Gothic')" };
-const squareGothic: BMLBrowserFontFace = { source: "url('../dist/Kosugi-Regular.woff2'), local('MS Gothic')" };
+const roundGothic: BMLBrowserFontFace = { source: "url('../dist/KosugiMaru-Regular.woff2'), local('Kosugi Maru'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
+const boldRoundGothic: BMLBrowserFontFace = { source: "url('../dist/KosugiMaru-Bold.woff2'), local('Kosugi Maru'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
+const squareGothic: BMLBrowserFontFace = { source: "url('../dist/Kosugi-Regular.woff2'), local('Kosugi'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
 const ccContainer = browserElement.querySelector(".arib-video-cc-container") as HTMLElement;
 const player = new CaptionPlayer(document.createElement("video"), ccContainer);
 // リモコン
@@ -113,6 +114,64 @@ const epg: EPG = {
         return true;
     }
 };
+
+let reservationCache: Reservation[] | null = null;
+function loadReservations(): Reservation[] {
+    return reservationCache ?? [];
+}
+function saveReservations(list: Reservation[]) {
+    reservationCache = normalizeReservations(list);
+    postMessage({ type: "reservationReplace", reservations: reservationCache } as any);
+}
+function reservationDefaults() {
+    return {
+        originalNetworkId: currentServiceIds.originalNetworkId ?? networkId ?? null,
+        transportStreamId: currentServiceIds.transportStreamId ?? null,
+        serviceId: currentServiceIds.serviceId ?? serviceId ?? null,
+        eventId: null,
+        seriesId: null,
+    };
+}
+function buildBmlReservation(kind: "tune" | "record", ref: any, startTime?: any, expireTime?: any) {
+    return makeReservation(kind, ref, reservationDefaults(), startTime, undefined, expireTime);
+}
+Object.assign(epg as any, {
+    resolveEventReference(ref: any) {
+        return parseEventReference(ref, reservationDefaults());
+    },
+    isScheduledToTune(ref: any, startTime?: any) {
+        const r = buildBmlReservation("tune", ref, startTime);
+        return r != null && loadReservations().some(x => sameReservationTarget(x, r));
+    },
+    scheduleToTune(ref: any, startTime?: any) {
+        const r = buildBmlReservation("tune", ref, startTime);
+        if (r == null) return false;
+        saveReservations(upsertReservation(loadReservations(), r));
+        return true;
+    },
+    unscheduleToTune(ref: any) {
+        const r = buildBmlReservation("tune", ref);
+        if (r == null) return false;
+        saveReservations(removeReservation(loadReservations(), r));
+        return true;
+    },
+    isScheduledToRecord(ref: any, startTime?: any) {
+        const r = buildBmlReservation("record", ref, startTime);
+        return r != null && loadReservations().some(x => sameReservationTarget(x, r));
+    },
+    scheduleToRecord(ref: any, startTime?: any) {
+        const r = buildBmlReservation("record", ref, startTime);
+        if (r == null) return false;
+        saveReservations(upsertReservation(loadReservations(), r));
+        return true;
+    },
+    unscheduleToRecord(ref: any) {
+        const r = buildBmlReservation("record", ref);
+        if (r == null) return false;
+        saveReservations(removeReservation(loadReservations(), r));
+        return true;
+    },
+});
 
 let networkEnabled = false;
 let isRecord = false;
@@ -227,6 +286,8 @@ let html5AutoStartBroadcastAIT = true;
 let residentAppVersion: { [appName: string]: any[] } = {};
 // nativeが挿入中のB-CASカードから読み取ったカードID (16進12桁)
 let cardIdHex: string | null = null;
+let browserVersion = "1.0";
+let eventMask = 0xffff;
 
 let currentServiceIds: { originalNetworkId?: number, transportStreamId?: number, serviceId?: number } = {};
 
@@ -322,10 +383,10 @@ const bmlBrowser = new BMLBrowser({
     inputApplication,
     greg: {
         getReg(index) {
-            return window.sessionStorage.getItem(`Greg[${index}]`) ?? "";
+            return window.sessionStorage.getItem(`bml-greg:${index}`) ?? "";
         },
         setReg(index, value) {
-            window.sessionStorage.setItem(`Greg[${index}]`, value);
+            window.sessionStorage.setItem(`bml-greg:${index}`, value);
         },
     },
     setMainAudioStreamCallback(componentId, channelId) {
@@ -585,7 +646,8 @@ function onMessage(msg: ResponseMessage) {
         processBroadcastAIT();
     }
     // HTML5アプリケーションエンジン向けに中継する
-    if (html5Enabled && (msg.type === "eitPresentFollowing" || msg.type === "programInfo" || msg.type === "esEventUpdated" || msg.type === "ait" || msg.type === "pmt" || (msg.type === "currentTime" && ++currentTimeCounter % 10 === 0))) {
+    const eventAllowed = msg.type !== "esEventUpdated" || (eventMask & 0x0004) !== 0;
+    if (eventAllowed && html5Enabled && (msg.type === "eitPresentFollowing" || msg.type === "programInfo" || msg.type === "esEventUpdated" || msg.type === "ait" || msg.type === "pmt" || (msg.type === "currentTime" && ++currentTimeCounter % 10 === 0))) {
         postMessage({ type: "html5Data", data: msg });
     }
     bmlBrowser.emitMessage(msg);
@@ -651,6 +713,9 @@ type ToWebViewMessage = {
     enabled: boolean,
     autoStartBroadcastAIT: boolean,
     residentAppVersion: { [appName: string]: any[] },
+    browserVersion?: string,
+    eventMask?: number,
+    reservations?: Reservation[],
 } | {
     type: "html5Stopped",
 } | {
@@ -776,6 +841,11 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         html5Enabled = data.enabled;
         html5AutoStartBroadcastAIT = data.autoStartBroadcastAIT;
         residentAppVersion = data.residentAppVersion ?? {};
+        browserVersion = data.browserVersion ?? browserVersion;
+        eventMask = data.eventMask ?? eventMask;
+        if (data.reservations != null) {
+            reservationCache = normalizeReservations(data.reservations);
+        }
     } else if (data.type === "html5Stopped") {
         broadcastAutoStarted = null;
     } else if (data.type === "bmlVisibility") {
@@ -812,14 +882,23 @@ function handleRPC(method: string, params: any): any {
         case "writePersistentArray":
             return bmlBrowser.nvram.writePersistentArray(params.filename, params.structure, params.data, undefined, true);
         case "getGreg":
-            return Array.from({ length: 64 }, (_, i) => window.sessionStorage.getItem(`Greg[${i}]`) ?? "");
+            return Array.from({ length: 64 }, (_, i) => window.sessionStorage.getItem(`bml-greg:${i}`) ?? "");
         case "setGreg":
-            window.sessionStorage.setItem(`Greg[${params.index}]`, String(params.value));
+            window.sessionStorage.setItem(`bml-greg:${params.index}`, String(params.value));
             return true;
         case "getCurrentEvent":
             return lastEIT;
         case "getBroadcastAIT":
             return aitHost.getBroadcastAIT();
+        case "getBrowserVersion":
+            return browserVersion;
+        case "getEventMask":
+            return eventMask;
+        case "reservationList":
+            return loadReservations();
+        case "reservationReplace":
+            saveReservations(normalizeReservations(params.reservations));
+            return loadReservations();
     }
     return null;
 }
@@ -842,6 +921,7 @@ function onResized() {
     const s = Math.min(scaleX, scaleY);
     document.body.style.transform = `translate(${Math.ceil((contentWidth * s + windowWidth) / 2 - contentWidth * s)}px, ${Math.ceil((contentHeight * s + windowHeight) / 2 - contentHeight * s)}px) scale(${s})`;
     document.body.style.transformOrigin = `0px 0px`;
+    document.body.style.fontFamily = fontStacks.squareGothic;
     const { left, top, right, bottom } = videoContainer.getBoundingClientRect();
     postMessage({
         type: "videoChanged",

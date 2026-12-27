@@ -1,6 +1,7 @@
 import { SVGProvider, SVGProviderOption } from "aribb24.js";
 import { playRomSound } from "web-bml";
 import { VideoPlayer } from "./video_player";
+import { fontStacks } from "./receiver_features";
 
 // 別途PESを受け取って字幕を描画する
 export class CaptionPlayer extends VideoPlayer {
@@ -13,7 +14,7 @@ export class CaptionPlayer extends VideoPlayer {
         this.container.append(this.svg);
         this.container.append(this.superSVG);
         this.captionOption = {
-            normalFont: "丸ゴシック",
+            normalFont: fontStacks.roundGothic,
             forceStrokeColor: true,
         };
     }
@@ -34,31 +35,55 @@ export class CaptionPlayer extends VideoPlayer {
 
     pcr: number | undefined;
 
+    private renderedPts: number | undefined;
+    private playbackRate = 1;
+
+    public setPlaybackRate(rate: number) {
+        this.playbackRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
+    }
+
     public updateTime(pcr: number) {
+        const previous = this.pcr;
         this.pcr = pcr;
-        if (this.pes != null && this.pts != null && this.endTime != null && this.pcr != null && this.pts + this.endTime < this.pcr) {
-            // CS
-            this.svg.replaceChildren();
-            this.pes = undefined;
-            this.pts = undefined;
-            this.endTime = undefined;
+        if (previous != null && Math.abs(pcr - previous) > 10_000) {
+            // 大きな時刻跳躍では文字スーパーを残さない
+            this.superSVG.replaceChildren();
+            this.superEndPCR = undefined;
         }
         if (this.superEndPCR != null && this.superEndPCR < this.pcr) {
             this.superSVG.replaceChildren();
+            this.superEndPCR = undefined;
         }
-        let pesIndex: number = this.peses.findIndex(x => x.pts > pcr);
-        if (pesIndex === -1) {
-            pesIndex = this.peses.length;
+        // 巻き戻し・追いかけ再生でも同じ字幕へ戻れるよう、直近分は保持する。
+        // 保持範囲は再生速度に合わせて広げるが、際限なくは増やさない。
+        const keepMillis = Math.min(30 * 60 * 1000, Math.max(3 * 60 * 1000, 3 * 60 * 1000 * this.playbackRate));
+        this.peses = this.peses.filter(x => x.pts + x.endTime >= pcr - keepMillis && x.pts <= pcr + keepMillis);
+        if (this.peses.length > 512) {
+            this.peses.splice(0, this.peses.length - 512);
         }
-        if (pesIndex > 0) {
-            const pes = this.peses[pesIndex - 1];
-            this.pes = pes.pes;
-            this.pts = pes.pts;
-            this.endTime = pes.endTime;
-            if (this.peses.splice(0, pesIndex).find(x => x.pts <= pcr + x.endTime) != null) {
-                this.svg.replaceChildren();
+        let current: typeof this.peses[number] | undefined;
+        for (const pes of this.peses) {
+            if (pes.pts <= pcr && pcr < pes.pts + pes.endTime) {
+                current = pes;
             }
+        }
+        if (current == null) {
+            if (this.pes != null) {
+                this.svg.replaceChildren();
+                this.pes = undefined;
+                this.pts = undefined;
+                this.endTime = undefined;
+                this.renderedPts = undefined;
+            }
+            return;
+        }
+        if (this.renderedPts !== current.pts || this.pes !== current.pes) {
+            this.pes = current.pes;
+            this.pts = current.pts;
+            this.endTime = current.endTime;
+            this.svg.replaceChildren();
             this.render();
+            this.renderedPts = current.pts;
         }
     }
 

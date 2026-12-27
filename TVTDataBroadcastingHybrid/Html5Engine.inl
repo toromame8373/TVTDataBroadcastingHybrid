@@ -7,6 +7,10 @@
 
 #include <fstream>
 #include <map>
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstring>
 
 static const wchar_t* HTML5_RPC_URL = L"https://tvtdatabroadcastinghybrid-api.invalid/html5rpc";
 
@@ -78,11 +82,20 @@ void CDataBroadcastingWV2::SendHtml5Config()
             residentAppVersion[name] = values;
         }
     }
+    this->LoadReservations();
+    nlohmann::json reservations;
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        reservations = this->reservations;
+    }
     nlohmann::json msg{
         { "type", "html5Config" },
         { "enabled", this->html5Enabled && this->proxySession != nullptr },
         { "autoStartBroadcastAIT", this->GetIniItem(L"AutoStartBroadcastAIT", 1) != 0 },
         { "residentAppVersion", residentAppVersion },
+        { "browserVersion", wstrToUTF8String(this->GetIniItem(L"Html5BrowserVersion", L"1.0").c_str()) },
+        { "eventMask", this->GetIniItem(L"Html5EventMask", 0xffff) },
+        { "reservations", reservations },
     };
     this->webView->PostWebMessageAsJson(utf8StrToWString(msg.dump().c_str()).c_str());
 }
@@ -180,6 +193,20 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
             }
         }
     }
+    nlohmann::json refusedKeys = nlohmann::json::array();
+    {
+        std::wstringstream ss(this->GetIniItem(L"Html5RefusedKeys", L""));
+        std::wstring key;
+        while (std::getline(ss, key, L','))
+        {
+            key.erase(0, key.find_first_not_of(L" \t"));
+            if (!key.empty())
+            {
+                key.erase(key.find_last_not_of(L" \t") + 1);
+                refusedKeys.push_back(wstrToUTF8String(key.c_str()));
+            }
+        }
+    }
     nlohmann::json deviceIdentifiers = nlohmann::json::object();
     for (auto&& [k, v] : ParseNameValueList(this->GetIniItem(L"DeviceIdentifier", L"")))
     {
@@ -222,13 +249,16 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
         { "systemInformation", {
             { "makerid", wstrToUTF8String(this->GetIniItem(L"Html5MakerId", L"00").c_str()) },
             { "browsername", "TVTDataBroadcastingHybrid" },
-            { "browserversion", "1.0" },
+            { "browserversion", wstrToUTF8String(this->GetIniItem(L"Html5BrowserVersion", L"1.0").c_str()) },
             { "modelname", wstrToUTF8String(this->GetIniItem(L"Html5ModelName", L"TVTest").c_str()) },
             { "baseurl", bs4k ? "https://arib4k.invalid/" : "" },
         } },
         { "deviceIdentifiers", deviceIdentifiers },
         { "defaultResolution", bs4k ? nlohmann::json{ { "width", 3840 }, { "height", 2160 } } : nlohmann::json{ { "width", 1920 }, { "height", 1080 } } },
         { "rpcUrl", wstrToUTF8String(HTML5_RPC_URL) },
+        { "browserVersion", wstrToUTF8String(this->GetIniItem(L"Html5BrowserVersion", L"1.0").c_str()) },
+        { "refusedKeys", refusedKeys },
+        { "eventMask", this->GetIniItem(L"Html5EventMask", 0xffff) },
         { "debug", this->GetIniItem(L"Html5Debug", 0) != 0 },
     };
     if (this->html5Unmanaged)
@@ -254,7 +284,7 @@ void CDataBroadcastingWV2::LaunchHtml5(const nlohmann::json& launch)
     }
     this->m_pApp->AddLog((L"HTML5アプリケーションを起動します: " + utf8StrToWString(url.c_str())).c_str(), TVTest::LOG_TYPE_INFORMATION);
     this->html5Launch = launch;
-    this->html5Unmanaged = false;
+    this->html5Unmanaged = launch.value("unmanaged", false);
     // 毎回読み込む (開発中に差し替えられるように)
     this->html5RuntimeScript.clear();
     {
@@ -320,10 +350,7 @@ void CDataBroadcastingWV2::CreateHtml5WebView()
                 : this->GetIniItem(L"Html5UserAgent", L"");
             if (custom.empty())
             {
-                // 既定のUAに受信機情報を付加する
-                custom = std::wstring(ua.get()) + (profile == "bs4k"
-                    ? L" A-PAB/1.0 (4K browser,2160p;000000;TVTest;1;0;)"
-                    : L" Hybridcast/1.0 (;TVTest;TVTDataBroadcastingHybrid;1.0;)");
+                custom = this->BuildUserAgent(profile, ua.get() ? std::wstring(ua.get()) : std::wstring());
             }
             settings2->put_UserAgent(custom.c_str());
         }
@@ -726,6 +753,10 @@ void CDataBroadcastingWV2::OnHtml5WebMessage(const nlohmann::json& a)
     {
         this->SetCaptionState(a.value("visible", false));
     }
+    else if (type == "html5CompanionMessage")
+    {
+        this->BroadcastCompanion(a.value("data", nlohmann::json::object()));
+    }
 }
 
 bool CDataBroadcastingWV2::OnHtml5Command(int ID)
@@ -803,30 +834,37 @@ void CDataBroadcastingWV2::LoadHtml5Storage()
         return;
     }
     this->html5StorageLoaded = true;
-    std::ifstream ifs(std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage.json", std::ios::binary);
-    if (!ifs)
+    // 共通領域・事業者専用領域・証明書関連を分けて保存する。
+    // 旧形式の単一ファイルも読み込む。
+    for (const wchar_t* name : { L"aribhtml5_storage.json", L"aribhtml5_storage_local.json", L"aribhtml5_storage_cert.json" })
     {
-        return;
-    }
-    try
-    {
-        auto json = nlohmann::json::parse(ifs);
-        for (auto&& [k, v] : json.items())
+        std::ifstream ifs(std::filesystem::path(this->baseDirectory) / name, std::ios::binary);
+        if (!ifs)
         {
-            if (v.is_string())
+            continue;
+        }
+        try
+        {
+            auto json = nlohmann::json::parse(ifs);
+            for (auto&& [k, v] : json.items())
             {
-                this->html5Storage[k] = v.get<std::string>();
+                if (v.is_string())
+                {
+                    this->html5Storage[k] = v.get<std::string>();
+                }
             }
         }
-    }
-    catch (...)
-    {
+        catch (...)
+        {
+        }
     }
 }
 
 void CDataBroadcastingWV2::SaveHtml5Storage()
 {
-    nlohmann::json json = nlohmann::json::object();
+    nlohmann::json common = nlohmann::json::object();
+    nlohmann::json local = nlohmann::json::object();
+    nlohmann::json cert = nlohmann::json::object();
     for (auto&& [k, v] : this->html5Storage)
     {
         // greg/uregは不揮発ではない
@@ -834,10 +872,29 @@ void CDataBroadcastingWV2::SaveHtml5Storage()
         {
             continue;
         }
-        json[k] = v;
+        auto lower = k;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        if (lower.find("cert") != std::string::npos)
+        {
+            cert[k] = v;
+        }
+        else if (k.find(":_wlocal") != std::string::npos || k.find(":_local") != std::string::npos
+            || k.starts_with("_wlocal") || k.starts_with("_local"))
+        {
+            local[k] = v;
+        }
+        else
+        {
+            common[k] = v;
+        }
     }
-    std::ofstream ofs(std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage.json", std::ios::binary | std::ios::trunc);
-    ofs << json.dump();
+    auto write = [this](const wchar_t* name, const nlohmann::json& json) {
+        std::ofstream ofs(std::filesystem::path(this->baseDirectory) / name, std::ios::binary | std::ios::trunc);
+        ofs << json.dump();
+    };
+    write(L"aribhtml5_storage.json", common);
+    write(L"aribhtml5_storage_local.json", local);
+    write(L"aribhtml5_storage_cert.json", cert);
 }
 
 nlohmann::json CDataBroadcastingWV2::HandleHtml5NativeRPC(const std::string& method, const nlohmann::json& params, bool& handled)
@@ -885,6 +942,26 @@ nlohmann::json CDataBroadcastingWV2::HandleHtml5NativeRPC(const std::string& met
             this->SaveHtml5Storage();
         }
         return true;
+    }
+    if (method == "reservationList")
+    {
+        this->LoadReservations();
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        return this->reservations;
+    }
+    if (method == "reservationReplace")
+    {
+        this->ReplaceReservations(params.value("reservations", nlohmann::json::array()));
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        return this->reservations;
+    }
+    if (method == "getBrowserVersion")
+    {
+        return wstrToUTF8String(this->GetIniItem(L"Html5BrowserVersion", L"1.0").c_str());
+    }
+    if (method == "getEventMask")
+    {
+        return this->GetIniItem(L"Html5EventMask", 0xffff);
     }
     if (method == "isCommonEvent")
     {
@@ -1475,5 +1552,907 @@ void CDataBroadcastingWV2::ApplyHtml5Video()
     {
         this->html5Muted = mute;
         this->m_pApp->SetMute(mute);
+    }
+}
+
+// ---------------------------------------------------------------
+// 視聴・録画予約 / User-Agent / 外部端末連携
+// ---------------------------------------------------------------
+
+#include <chrono>
+#include <cctype>
+#include <cstring>
+
+static long long UnixMillisNow()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+static bool ValidReservation(const nlohmann::json& r)
+{
+    if (!r.is_object())
+    {
+        return false;
+    }
+    auto kind = r.value("kind", std::string());
+    if (kind != "tune" && kind != "record")
+    {
+        return false;
+    }
+    for (const char* key : { "originalNetworkId", "transportStreamId", "serviceId" })
+    {
+        if (!r.contains(key) || !r[key].is_number_integer())
+        {
+            return false;
+        }
+        auto v = r[key].get<long long>();
+        if (v < 0 || v > 0xffff)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void CDataBroadcastingWV2::LoadReservations()
+{
+    std::lock_guard<std::mutex> lock(this->reservationsMutex);
+    if (this->reservationsLoaded)
+    {
+        return;
+    }
+    this->reservationsLoaded = true;
+    std::ifstream ifs(std::filesystem::path(this->baseDirectory) / L"reservations.json", std::ios::binary);
+    if (!ifs)
+    {
+        return;
+    }
+    try
+    {
+        auto json = nlohmann::json::parse(ifs);
+        if (json.is_array())
+        {
+            this->reservations = nlohmann::json::array();
+            for (auto&& r : json)
+            {
+                if (ValidReservation(r) && this->reservations.size() < 256)
+                {
+                    this->reservations.push_back(r);
+                }
+            }
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+void CDataBroadcastingWV2::SaveReservations()
+{
+    nlohmann::json snapshot;
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        snapshot = this->reservations;
+    }
+    std::ofstream ofs(std::filesystem::path(this->baseDirectory) / L"reservations.json", std::ios::binary | std::ios::trunc);
+    ofs << snapshot.dump();
+}
+
+void CDataBroadcastingWV2::ReplaceReservations(const nlohmann::json& value)
+{
+    this->LoadReservations();
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        this->reservations = nlohmann::json::array();
+        if (value.is_array())
+        {
+            for (auto&& r : value)
+            {
+                if (ValidReservation(r) && this->reservations.size() < 256)
+                {
+                    this->reservations.push_back(r);
+                }
+            }
+        }
+    }
+    this->SaveReservations();
+}
+
+void CDataBroadcastingWV2::CheckReservations()
+{
+    this->LoadReservations();
+    auto now = UnixMillisNow();
+    std::vector<nlohmann::json> due;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        nlohmann::json kept = nlohmann::json::array();
+        for (auto&& r : this->reservations)
+        {
+            long long start = r.value("startTimeUnixMillis", 0LL);
+            long long expire = r.value("expireTimeUnixMillis", 0LL);
+            if (expire > 0 && expire < now)
+            {
+                changed = true;
+                continue;
+            }
+            if (start > 0 && start <= now + 2000)
+            {
+                changed = true;
+                // 10分以上過ぎたものは実行しない
+                if (start >= now - 10 * 60 * 1000)
+                {
+                    due.push_back(r);
+                }
+                continue;
+            }
+            kept.push_back(r);
+        }
+        this->reservations = kept;
+    }
+    if (changed)
+    {
+        this->SaveReservations();
+    }
+    for (auto&& r : due)
+    {
+        this->TuneToService(
+            r.value("originalNetworkId", 0),
+            r.value("transportStreamId", 0),
+            r.value("serviceId", 0));
+        if (r.value("kind", std::string()) == "record")
+        {
+            TVTest::RecordStatusInfo status = {};
+            status.Size = sizeof(status);
+            bool recording = this->m_pApp->GetRecordStatus(&status)
+                && status.Status != TVTest::RECORD_STATUS_NOTRECORDING;
+            if (recording)
+            {
+                this->m_pApp->AddLog(L"録画予約の時刻になりましたが、既に録画中のため開始しませんでした。", TVTest::LOG_TYPE_WARNING);
+            }
+            else
+            {
+                TVTest::RecordInfo info = {};
+                info.Size = sizeof(info);
+                long long duration = r.value("durationSeconds", 0LL);
+                if (duration > 0)
+                {
+                    info.StopTimeSpec = TVTest::RECORD_STOP_DURATION;
+                    info.StopTime.Duration = (ULONGLONG)duration * 1000;
+                }
+                if (!this->m_pApp->StartRecord(&info))
+                {
+                    this->m_pApp->AddLog(L"録画予約の開始に失敗しました。", TVTest::LOG_TYPE_ERROR);
+                }
+            }
+        }
+    }
+}
+
+static std::wstring SanitizeUserAgentPart(std::wstring value)
+{
+    for (auto&& c : value)
+    {
+        if (c == L'(' || c == L')' || c == L';' || c == L'\r' || c == L'\n')
+        {
+            c = L'_';
+        }
+    }
+    if (value.size() > 64)
+    {
+        value.resize(64);
+    }
+    return value;
+}
+
+std::wstring CDataBroadcastingWV2::BuildUserAgent(const std::string& profile, const std::wstring& baseUserAgent)
+{
+    auto maker = SanitizeUserAgentPart(this->GetIniItem(L"Html5MakerId", L"00"));
+    auto model = SanitizeUserAgentPart(this->GetIniItem(L"Html5ModelName", L"TVTest"));
+    auto version = SanitizeUserAgentPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"));
+    std::wstring result = baseUserAgent;
+    if (!result.empty())
+    {
+        result += L" ";
+    }
+    if (profile == "bs4k")
+    {
+        result += L"A-PAB/1.0 (3840x2160;" + maker + L";" + model + L";" + version + L";)";
+    }
+    else
+    {
+        result += L"Hybridcast/" + version + L" (" + maker + L";" + model + L";TVTDataBroadcastingHybrid;" + version + L";)";
+    }
+    return result;
+}
+
+static bool SendAll(SOCKET socket, const char* data, size_t size)
+{
+    while (size > 0)
+    {
+        int sent = send(socket, data, (int)std::min<size_t>(size, 65536), 0);
+        if (sent <= 0)
+        {
+            return false;
+        }
+        data += sent;
+        size -= (size_t)sent;
+    }
+    return true;
+}
+
+static bool SendAll(SOCKET socket, const std::string& data)
+{
+    return SendAll(socket, data.data(), data.size());
+}
+
+static std::string LowerAscii(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    return s;
+}
+
+static std::string TrimAscii(const std::string& s)
+{
+    auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+    {
+        return {};
+    }
+    auto last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+static std::map<std::string, std::string> ParseHttpHeaders(const std::string& head)
+{
+    std::map<std::string, std::string> headers;
+    std::istringstream stream(head);
+    std::string line;
+    std::getline(stream, line);
+    while (std::getline(stream, line))
+    {
+        auto pos = line.find(':');
+        if (pos != std::string::npos)
+        {
+            headers[LowerAscii(TrimAscii(line.substr(0, pos)))] = TrimAscii(line.substr(pos + 1));
+        }
+    }
+    return headers;
+}
+
+// WebSocketのハンドシェイクに使うSHA-1とBase64
+static std::string Sha1(const std::string& input)
+{
+    uint32_t h[5] = { 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0 };
+    std::string data = input;
+    uint64_t bits = (uint64_t)input.size() * 8;
+    data.push_back((char)0x80);
+    while ((data.size() % 64) != 56)
+    {
+        data.push_back(0);
+    }
+    for (int i = 7; i >= 0; i--)
+    {
+        data.push_back((char)((bits >> (i * 8)) & 0xff));
+    }
+    auto rol = [](uint32_t v, int n) { return (v << n) | (v >> (32 - n)); };
+    for (size_t offset = 0; offset < data.size(); offset += 64)
+    {
+        uint32_t w[80] = {};
+        for (int i = 0; i < 16; i++)
+        {
+            w[i] = ((uint32_t)(unsigned char)data[offset + i * 4] << 24)
+                | ((uint32_t)(unsigned char)data[offset + i * 4 + 1] << 16)
+                | ((uint32_t)(unsigned char)data[offset + i * 4 + 2] << 8)
+                | (uint32_t)(unsigned char)data[offset + i * 4 + 3];
+        }
+        for (int i = 16; i < 80; i++)
+        {
+            w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++)
+        {
+            uint32_t f, k;
+            if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+            uint32_t temp = rol(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rol(b, 30); b = a; a = temp;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    std::string result;
+    for (int i = 0; i < 5; i++)
+    {
+        for (int j = 3; j >= 0; j--)
+        {
+            result.push_back((char)((h[i] >> (j * 8)) & 0xff));
+        }
+    }
+    return result;
+}
+
+static std::string Base64Encode(const std::string& input)
+{
+    static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result;
+    for (size_t i = 0; i < input.size(); i += 3)
+    {
+        uint32_t v = (uint32_t)(unsigned char)input[i] << 16;
+        int remain = (int)std::min<size_t>(3, input.size() - i);
+        if (remain > 1) v |= (uint32_t)(unsigned char)input[i + 1] << 8;
+        if (remain > 2) v |= (uint32_t)(unsigned char)input[i + 2];
+        result.push_back(table[(v >> 18) & 63]);
+        result.push_back(table[(v >> 12) & 63]);
+        result.push_back(remain > 1 ? table[(v >> 6) & 63] : '=');
+        result.push_back(remain > 2 ? table[v & 63] : '=');
+    }
+    return result;
+}
+
+static bool SendWebSocketFrame(SOCKET socket, unsigned char opcode, const std::string& payload)
+{
+    std::string frame;
+    frame.push_back((char)(0x80 | opcode));
+    if (payload.size() < 126)
+    {
+        frame.push_back((char)payload.size());
+    }
+    else if (payload.size() <= 0xffff)
+    {
+        frame.push_back((char)126);
+        frame.push_back((char)((payload.size() >> 8) & 0xff));
+        frame.push_back((char)(payload.size() & 0xff));
+    }
+    else
+    {
+        frame.push_back((char)127);
+        for (int i = 7; i >= 0; i--)
+        {
+            frame.push_back((char)(((uint64_t)payload.size() >> (i * 8)) & 0xff));
+        }
+    }
+    frame += payload;
+    return SendAll(socket, frame);
+}
+
+nlohmann::json CDataBroadcastingWV2::CompanionStatus()
+{
+    this->LoadReservations();
+    size_t reservationCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        reservationCount = this->reservations.size();
+    }
+    return {
+        { "type", "status" },
+        { "html5Active", this->html5Active },
+        { "originalNetworkId", (int)this->currentChannel.NetworkID },
+        { "transportStreamId", (int)this->currentChannel.TransportStreamID },
+        { "serviceId", (int)this->currentService.ServiceID },
+        { "reservations", reservationCount },
+    };
+}
+
+void CDataBroadcastingWV2::QueueCompanionMessage(const nlohmann::json& message)
+{
+    {
+        std::lock_guard<std::mutex> lock(this->companionQueueMutex);
+        if (this->companionQueue.size() < 64)
+        {
+            this->companionQueue.push_back(message);
+        }
+    }
+    if (this->hMessageWnd)
+    {
+        PostMessageW(this->hMessageWnd, WM_APP_COMPANION, 0, 0);
+    }
+}
+
+void CDataBroadcastingWV2::ProcessCompanionQueue()
+{
+    std::vector<nlohmann::json> queue;
+    {
+        std::lock_guard<std::mutex> lock(this->companionQueueMutex);
+        queue.swap(this->companionQueue);
+    }
+    for (auto&& message : queue)
+    {
+        auto type = message.value("type", std::string());
+        if (type == "launch")
+        {
+            auto url = message.value("url", std::string());
+            if (url.starts_with("http://") || url.starts_with("https://"))
+            {
+                this->LaunchHtml5({
+                    { "profile", "hybridcast" },
+                    { "url", url },
+                    { "organizationId", message.value("organizationId", 0) },
+                    { "applicationId", message.value("applicationId", 0) },
+                    { "controlCode", 1 },
+                    { "applicationType", 0x10 },
+                    { "priority", 0 },
+                    { "boundaries", nlohmann::json::array() },
+                    { "unmanaged", true },
+                });
+            }
+        }
+        else if (type == "tune")
+        {
+            this->TuneToService(
+                message.value("originalNetworkId", 0),
+                message.value("transportStreamId", 0),
+                message.value("serviceId", 0));
+        }
+        else if (type == "key")
+        {
+            auto name = message.value("name", std::string());
+            bool valid = !name.empty() && name.size() <= 32
+                && std::all_of(name.begin(), name.end(), [](unsigned char c) {
+                    return std::isalnum(c) || c == '_';
+                });
+            if (valid)
+            {
+                this->PostToHtml5({ { "type", "key" }, { "name", name }, { "action", "press" } });
+            }
+        }
+        else
+        {
+            // その他のメッセージはHTML5アプリケーションへ渡す
+            this->PostToHtml5({ { "type", "companionMessage" }, { "data", message } });
+        }
+    }
+}
+
+void CDataBroadcastingWV2::BroadcastCompanion(const nlohmann::json& message)
+{
+    if (!message.is_object())
+    {
+        return;
+    }
+    std::vector<SOCKET> clients;
+    {
+        std::lock_guard<std::mutex> lock(this->companionClientsMutex);
+        clients = this->companionClients;
+    }
+    auto payload = message.dump();
+    std::lock_guard<std::mutex> lock(this->companionSendMutex);
+    for (auto client : clients)
+    {
+        SendWebSocketFrame(client, 0x1, payload);
+    }
+}
+
+void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string token)
+{
+    std::string request;
+    char buffer[8192];
+    size_t headerEnd = std::string::npos;
+    while (request.size() < 65536 && (headerEnd = request.find("\r\n\r\n")) == std::string::npos)
+    {
+        int received = recv(client, buffer, sizeof(buffer), 0);
+        if (received <= 0)
+        {
+            closesocket(client);
+            return;
+        }
+        request.append(buffer, (size_t)received);
+    }
+    if (headerEnd == std::string::npos)
+    {
+        closesocket(client);
+        return;
+    }
+    auto head = request.substr(0, headerEnd);
+    auto body = request.substr(headerEnd + 4);
+    std::istringstream firstLine(head);
+    std::string method, path;
+    firstLine >> method >> path;
+    auto headers = ParseHttpHeaders(head);
+    if (!token.empty())
+    {
+        auto authorization = headers.count("authorization") ? headers["authorization"] : std::string();
+        auto headerToken = headers.count("x-companion-token") ? headers["x-companion-token"] : std::string();
+        if (authorization != "Bearer " + token && headerToken != token)
+        {
+            SendAll(client, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            closesocket(client);
+            return;
+        }
+    }
+    size_t contentLength = 0;
+    if (headers.count("content-length"))
+    {
+        try { contentLength = (size_t)std::stoull(headers["content-length"]); } catch (...) {}
+    }
+    if (contentLength > 1024 * 1024)
+    {
+        closesocket(client);
+        return;
+    }
+    while (body.size() < contentLength)
+    {
+        int received = recv(client, buffer, (int)std::min(sizeof(buffer), contentLength - body.size()), 0);
+        if (received <= 0)
+        {
+            closesocket(client);
+            return;
+        }
+        body.append(buffer, (size_t)received);
+    }
+    auto sendJson = [client](const nlohmann::json& json) {
+        auto payload = json.dump();
+        SendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+            + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
+    };
+    if (method == "GET" && path == "/companion/status")
+    {
+        sendJson(this->CompanionStatus());
+    }
+    else if (method == "GET" && path == "/companion/description.xml")
+    {
+        std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            "<root xmlns=\"urn:schemas-upnp-org:device-1-0\"><specVersion><major>1</major><minor>0</minor></specVersion>"
+            "<device><deviceType>urn:dial-multiscreen-org:device:dial:1</deviceType>"
+            "<friendlyName>TVTDataBroadcastingHybrid</friendlyName>"
+            "<manufacturer>TVTDataBroadcastingHybrid</manufacturer>"
+            "<modelName>TVTDataBroadcastingHybrid</modelName>"
+            "<UDN>uuid:tvtdatabroadcastinghybrid-companion</UDN></device></root>";
+        SendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: "
+            + std::to_string(xml.size()) + "\r\nConnection: close\r\n\r\n" + xml);
+    }
+    else if (method == "POST" && path == "/companion/message")
+    {
+        try
+        {
+            auto message = nlohmann::json::parse(body);
+            if (message.is_object() && message.value("type", std::string()).size() > 0)
+            {
+                this->QueueCompanionMessage(message);
+                sendJson({ { "ok", true } });
+            }
+            else
+            {
+                sendJson({ { "ok", false } });
+            }
+        }
+        catch (...)
+        {
+            sendJson({ { "ok", false } });
+        }
+    }
+    else if (method == "GET" && path == "/companion/ws"
+        && LowerAscii(headers.count("upgrade") ? headers["upgrade"] : std::string()) == "websocket"
+        && headers.count("sec-websocket-key"))
+    {
+        auto accept = Base64Encode(Sha1(headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+        SendAll(client, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+        {
+            std::lock_guard<std::mutex> lock(this->companionClientsMutex);
+            this->companionClients.push_back(client);
+        }
+        {
+            std::lock_guard<std::mutex> lock(this->companionSendMutex);
+            SendWebSocketFrame(client, 0x1, this->CompanionStatus().dump());
+        }
+        std::string pending = body;
+        auto lastPing = GetTickCount64();
+        bool open = true;
+        while (open && this->companionRunning)
+        {
+            fd_set readSet;
+            FD_ZERO(&readSet);
+            FD_SET(client, &readSet);
+            timeval timeout = { 1, 0 };
+            int selected = select(0, &readSet, nullptr, nullptr, &timeout);
+            if (selected < 0)
+            {
+                break;
+            }
+            if (GetTickCount64() - lastPing >= 30000)
+            {
+                std::lock_guard<std::mutex> lock(this->companionSendMutex);
+                if (!SendWebSocketFrame(client, 0x9, ""))
+                {
+                    break;
+                }
+                lastPing = GetTickCount64();
+            }
+            if (selected == 0)
+            {
+                continue;
+            }
+            int received = recv(client, buffer, sizeof(buffer), 0);
+            if (received <= 0)
+            {
+                break;
+            }
+            pending.append(buffer, (size_t)received);
+            while (pending.size() >= 2)
+            {
+                unsigned char opcode = (unsigned char)pending[0] & 0x0f;
+                bool masked = ((unsigned char)pending[1] & 0x80) != 0;
+                uint64_t length = (unsigned char)pending[1] & 0x7f;
+                size_t pos = 2;
+                if (length == 126)
+                {
+                    if (pending.size() < pos + 2) break;
+                    length = ((uint64_t)(unsigned char)pending[pos] << 8) | (unsigned char)pending[pos + 1];
+                    pos += 2;
+                }
+                else if (length == 127)
+                {
+                    if (pending.size() < pos + 8) break;
+                    length = 0;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        length = (length << 8) | (unsigned char)pending[pos + i];
+                    }
+                    pos += 8;
+                }
+                if (length > 1024 * 1024)
+                {
+                    open = false;
+                    break;
+                }
+                unsigned char mask[4] = {};
+                if (masked)
+                {
+                    if (pending.size() < pos + 4) break;
+                    memcpy(mask, pending.data() + pos, 4);
+                    pos += 4;
+                }
+                if (pending.size() < pos + (size_t)length)
+                {
+                    break;
+                }
+                std::string payload = pending.substr(pos, (size_t)length);
+                if (masked)
+                {
+                    for (size_t i = 0; i < payload.size(); i++)
+                    {
+                        payload[i] = (char)((unsigned char)payload[i] ^ mask[i % 4]);
+                    }
+                }
+                pending.erase(0, pos + (size_t)length);
+                if (opcode == 0x8)
+                {
+                    open = false;
+                }
+                else if (opcode == 0x9)
+                {
+                    std::lock_guard<std::mutex> lock(this->companionSendMutex);
+                    SendWebSocketFrame(client, 0xA, payload);
+                }
+                else if (opcode == 0x1)
+                {
+                    try
+                    {
+                        auto message = nlohmann::json::parse(payload);
+                        if (message.is_object() && !message.value("type", std::string()).empty())
+                        {
+                            if (message.value("type", std::string()) == "ping")
+                            {
+                                std::lock_guard<std::mutex> lock(this->companionSendMutex);
+                                SendWebSocketFrame(client, 0x1, nlohmann::json{ { "type", "pong" } }.dump());
+                            }
+                            else
+                            {
+                                this->QueueCompanionMessage(message);
+                            }
+                        }
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(this->companionClientsMutex);
+            this->companionClients.erase(
+                std::remove(this->companionClients.begin(), this->companionClients.end(), client),
+                this->companionClients.end());
+        }
+    }
+    else
+    {
+        SendAll(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    shutdown(client, SD_BOTH);
+    closesocket(client);
+}
+
+void CDataBroadcastingWV2::CompanionLoop(int port, std::string bindAddress, std::string token)
+{
+    WSADATA wsa = {};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+    {
+        return;
+    }
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET)
+    {
+        WSACleanup();
+        return;
+    }
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons((u_short)port);
+    if (InetPtonA(AF_INET, bindAddress.c_str(), &address.sin_addr) != 1)
+    {
+        closesocket(listener);
+        WSACleanup();
+        return;
+    }
+    BOOL reuse = TRUE;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+    if (bind(listener, (sockaddr*)&address, sizeof(address)) != 0 || listen(listener, 16) != 0)
+    {
+        closesocket(listener);
+        WSACleanup();
+        return;
+    }
+    this->companionListenSocket = listener;
+    while (this->companionRunning)
+    {
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(listener, &readSet);
+        timeval timeout = { 0, 500000 };
+        if (select(0, &readSet, nullptr, nullptr, &timeout) <= 0)
+        {
+            continue;
+        }
+        SOCKET client = accept(listener, nullptr, nullptr);
+        if (client == INVALID_SOCKET)
+        {
+            continue;
+        }
+        DWORD receiveTimeout = 5000;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&receiveTimeout, sizeof(receiveTimeout));
+        std::lock_guard<std::mutex> lock(this->companionClientsMutex);
+        this->companionClientThreads.emplace_back([this, client, token]() {
+            this->HandleCompanionClient(client, token);
+        });
+    }
+    closesocket(listener);
+    this->companionListenSocket = INVALID_SOCKET;
+    WSACleanup();
+}
+
+void CDataBroadcastingWV2::CompanionDiscoveryLoop(int port, std::string advertiseAddress)
+{
+    WSADATA wsa = {};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+    {
+        return;
+    }
+    SOCKET socketHandle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (socketHandle == INVALID_SOCKET)
+    {
+        WSACleanup();
+        return;
+    }
+    BOOL reuse = TRUE;
+    setsockopt(socketHandle, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(1900);
+    address.sin_addr.s_addr = INADDR_ANY;
+    if (bind(socketHandle, (sockaddr*)&address, sizeof(address)) == 0)
+    {
+        ip_mreq request = {};
+        InetPtonA(AF_INET, "239.255.255.250", &request.imr_multiaddr);
+        request.imr_interface.s_addr = INADDR_ANY;
+        setsockopt(socketHandle, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&request, sizeof(request));
+        char buffer[4096];
+        while (this->companionRunning)
+        {
+            fd_set readSet;
+            FD_ZERO(&readSet);
+            FD_SET(socketHandle, &readSet);
+            timeval timeout = { 0, 500000 };
+            if (select(0, &readSet, nullptr, nullptr, &timeout) <= 0)
+            {
+                continue;
+            }
+            sockaddr_in sender = {};
+            int senderSize = sizeof(sender);
+            int received = recvfrom(socketHandle, buffer, sizeof(buffer) - 1, 0, (sockaddr*)&sender, &senderSize);
+            if (received <= 0)
+            {
+                continue;
+            }
+            buffer[received] = 0;
+            std::string text = LowerAscii(buffer);
+            if (text.find("m-search") == std::string::npos
+                || (text.find("dial") == std::string::npos && text.find("ssdp:all") == std::string::npos))
+            {
+                continue;
+            }
+            std::string response = "HTTP/1.1 200 OK\r\n"
+                "CACHE-CONTROL: max-age=1800\r\n"
+                "EXT:\r\n"
+                "LOCATION: http://" + advertiseAddress + ":" + std::to_string(port) + "/companion/description.xml\r\n"
+                "SERVER: TVTDataBroadcastingHybrid/1.0 UPnP/1.1\r\n"
+                "ST: urn:dial-multiscreen-org:service:dial:1\r\n"
+                "USN: uuid:tvtdatabroadcastinghybrid-companion::urn:dial-multiscreen-org:service:dial:1\r\n\r\n";
+            sendto(socketHandle, response.data(), (int)response.size(), 0, (sockaddr*)&sender, senderSize);
+        }
+    }
+    closesocket(socketHandle);
+    WSACleanup();
+}
+
+void CDataBroadcastingWV2::StartCompanion()
+{
+    int port = this->GetIniItem(L"CompanionPort", 0);
+    if (port <= 0 || port > 65535 || this->companionRunning)
+    {
+        return;
+    }
+    auto bindAddress = wstrToUTF8String(this->GetIniItem(L"CompanionBindAddress", L"127.0.0.1").c_str());
+    auto token = wstrToUTF8String(this->GetIniItem(L"CompanionToken", L"").c_str());
+    bool loopback = bindAddress == "127.0.0.1" || bindAddress == "::1";
+    if (!loopback && token.empty())
+    {
+        this->m_pApp->AddLog(L"外部端末連携は、ループバック以外で待ち受ける場合にCompanionTokenの設定が必要です。", TVTest::LOG_TYPE_ERROR);
+        return;
+    }
+    this->companionRunning = true;
+    this->companionThread = std::thread([this, port, bindAddress, token]() {
+        this->CompanionLoop(port, bindAddress, token);
+    });
+    if (this->GetIniItem(L"CompanionDiscovery", 0) != 0)
+    {
+        auto advertise = wstrToUTF8String(this->GetIniItem(L"CompanionAdvertiseAddress", L"127.0.0.1").c_str());
+        this->companionDiscoveryThread = std::thread([this, port, advertise]() {
+            this->CompanionDiscoveryLoop(port, advertise);
+        });
+    }
+}
+
+void CDataBroadcastingWV2::StopCompanion()
+{
+    if (!this->companionRunning.exchange(false))
+    {
+        return;
+    }
+    if (this->companionThread.joinable())
+    {
+        this->companionThread.join();
+    }
+    if (this->companionDiscoveryThread.joinable())
+    {
+        this->companionDiscoveryThread.join();
+    }
+    std::vector<SOCKET> clients;
+    {
+        std::lock_guard<std::mutex> lock(this->companionClientsMutex);
+        clients = this->companionClients;
+    }
+    for (auto client : clients)
+    {
+        shutdown(client, SD_BOTH);
+    }
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard<std::mutex> lock(this->companionClientsMutex);
+        threads.swap(this->companionClientThreads);
+    }
+    for (auto&& thread : threads)
+    {
+        if (thread.joinable())
+        {
+            thread.join();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(this->companionClientsMutex);
+        this->companionClients.clear();
     }
 }

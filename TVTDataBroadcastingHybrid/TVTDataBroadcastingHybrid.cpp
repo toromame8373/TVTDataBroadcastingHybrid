@@ -18,7 +18,10 @@
 #include <algorithm>
 #include <winscard.h>
 #include <thread>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #pragma comment(lib, "winscard.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 using namespace Microsoft::WRL;
 
@@ -33,6 +36,7 @@ using namespace Microsoft::WRL;
 #define WM_APP_ENABLE_PLUGIN (WM_APP + 4)
 #define WM_APP_DB4K (WM_APP + 5)
 #define WM_APP_IRDID (WM_APP + 6)
+#define WM_APP_COMPANION (WM_APP + 7)
 
 // サイドパネル向けメッセージ
 #define WM_APP_ON_PANEL_COLOR_CHANGE (WM_APP + 0)
@@ -442,6 +446,7 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     std::string cardId;
     std::mutex cardIdMutex;
     std::atomic<bool> cardIdStarted{ false };
+    std::atomic<bool> cardIdPolling{ false };
     std::thread cardIdThread;
     std::string ReadBCASCardID();
     void StartReadCardIdAsync();
@@ -463,6 +468,35 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     nlohmann::json HandleHtml5NativeRPC(const std::string& method, const nlohmann::json& params, bool& handled);
     void LoadHtml5Storage();
     void SaveHtml5Storage();
+    // 視聴・録画予約
+    nlohmann::json reservations = nlohmann::json::array();
+    bool reservationsLoaded = false;
+    std::mutex reservationsMutex;
+    void LoadReservations();
+    void SaveReservations();
+    void ReplaceReservations(const nlohmann::json& value);
+    void CheckReservations();
+    std::wstring BuildUserAgent(const std::string& profile, const std::wstring& baseUserAgent);
+    // 外部端末連携 (既定では無効)
+    std::atomic<bool> companionRunning{ false };
+    std::thread companionThread;
+    std::thread companionDiscoveryThread;
+    std::vector<std::thread> companionClientThreads;
+    std::mutex companionClientsMutex;
+    std::vector<SOCKET> companionClients;
+    std::mutex companionSendMutex;
+    std::mutex companionQueueMutex;
+    std::vector<nlohmann::json> companionQueue;
+    SOCKET companionListenSocket = INVALID_SOCKET;
+    void StartCompanion();
+    void StopCompanion();
+    void CompanionLoop(int port, std::string bindAddress, std::string token);
+    void CompanionDiscoveryLoop(int port, std::string advertiseAddress);
+    void HandleCompanionClient(SOCKET client, std::string token);
+    nlohmann::json CompanionStatus();
+    void QueueCompanionMessage(const nlohmann::json& message);
+    void ProcessCompanionQueue();
+    void BroadcastCompanion(const nlohmann::json& message);
     bool html5Muted = false;
     std::string db4kRunningKey;
     std::string db4kWaitingEntry;
@@ -824,6 +858,7 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
                 }
             }
             pThis->CheckDB4K();
+            pThis->CheckReservations();
             break;
         }
         }
@@ -838,6 +873,11 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
     {
         // 別スレッドでのカードID読み取り完了。WebViewへ反映する
         pThis->PostIRDID();
+        break;
+    }
+    case WM_APP_COMPANION:
+    {
+        pThis->ProcessCompanionQueue();
         break;
     }
     case WM_APP_RESIZE:
@@ -1396,6 +1436,10 @@ void CDataBroadcastingWV2::InitWebView2()
                     {
                         this->LaunchHtml5(a);
                     }
+                    else if (type == "reservationReplace")
+                    {
+                        this->ReplaceReservations(a.value("reservations", nlohmann::json::array()));
+                    }
                     else if (type == "killHtml5")
                     {
                         if (this->html5Active)
@@ -1747,6 +1791,8 @@ void CDataBroadcastingWV2::ResizeVideoWindow()
 
 void CDataBroadcastingWV2::Disable(bool finalize)
 {
+    this->StopCompanion();
+    this->cardIdPolling = false;
     // カードID読み取りスレッドを終了させる (hMessageWnd破棄より前)
     if (this->cardIdThread.joinable())
     {
@@ -1869,6 +1915,8 @@ bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
         InitWebView2();
         // カードIDの読み取りを先に(別スレッドで)開始しておく
         this->StartReadCardIdAsync();
+        this->LoadReservations();
+        this->StartCompanion();
         SetTimer(this->hMessageWnd, IDT_RESIZE, 1000, nullptr);
         this->EnablePanelButtons(true);
         if (this->GetIniItem(L"EnableNetwork", 0))
@@ -1940,6 +1988,10 @@ std::string CDataBroadcastingWV2::ReadBCASCardID()
 // スマートカードI/Oはカードが使用中だとブロックしうるため、UIスレッドでは行わず別スレッドで読む
 void CDataBroadcastingWV2::StartReadCardIdAsync()
 {
+    if (!this->hMessageWnd)
+    {
+        return;
+    }
     if (this->cardIdStarted.exchange(true))
     {
         return;
@@ -1952,16 +2004,30 @@ void CDataBroadcastingWV2::StartReadCardIdAsync()
         this->cardId = iniCardId;
         return;
     }
+    this->cardIdPolling = true;
     this->cardIdThread = std::thread([this]() {
-        auto id = this->ReadBCASCardID();
+        std::string previous;
+        bool first = true;
+        while (this->cardIdPolling)
         {
-            std::lock_guard<std::mutex> lock(this->cardIdMutex);
-            this->cardId = id;
-        }
-        // 読み取り完了をUIスレッドに通知してWebViewへ反映する
-        if (this->hMessageWnd)
-        {
-            PostMessageW(this->hMessageWnd, WM_APP_IRDID, 0, 0);
+            auto id = this->ReadBCASCardID();
+            if (first || id != previous)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(this->cardIdMutex);
+                    this->cardId = id;
+                }
+                if (this->hMessageWnd)
+                {
+                    PostMessageW(this->hMessageWnd, WM_APP_IRDID, 0, 0);
+                }
+                previous = id;
+                first = false;
+            }
+            for (int i = 0; i < 300 && this->cardIdPolling; i++)
+            {
+                Sleep(100);
+            }
         }
     });
 }
@@ -1969,10 +2035,6 @@ void CDataBroadcastingWV2::StartReadCardIdAsync()
 // 現在キャッシュされているカードIDをBML(WebView#1)へ送る (非ブロッキング)
 void CDataBroadcastingWV2::PostIRDID()
 {
-    if (!this->webView)
-    {
-        return;
-    }
     std::string id;
     {
         std::lock_guard<std::mutex> lock(this->cardIdMutex);
@@ -1982,7 +2044,16 @@ void CDataBroadcastingWV2::PostIRDID()
         { "type", "irdid" },
         { "value", id.empty() ? nlohmann::json(nullptr) : nlohmann::json(id) },
     };
-    this->webView->PostWebMessageAsJson(utf8StrToWString(msg.dump().c_str()).c_str());
+    if (this->webView)
+    {
+        this->webView->PostWebMessageAsJson(utf8StrToWString(msg.dump().c_str()).c_str());
+    }
+    this->PostToHtml5({
+        { "type", "deviceIdentifier" },
+        { "identifierType", 5 },
+        { "value", id.empty() ? nlohmann::json(nullptr) : nlohmann::json(id) },
+        { "connected", !id.empty() },
+    });
 }
 
 void CDataBroadcastingWV2::SendIRDID()

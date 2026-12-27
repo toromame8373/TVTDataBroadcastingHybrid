@@ -44,6 +44,54 @@ function text(e: Element | undefined): string | undefined {
     return e?.textContent?.trim() ?? undefined;
 }
 
+function validId(value: number): boolean {
+    return Number.isInteger(value) && value >= 0 && value <= 0xffff;
+}
+
+function sanitizeBoundaries(boundaries: Html5Application["boundaries"]): Html5Application["boundaries"] {
+    return boundaries.map(boundary => ({
+        permissionBitmaps: boundary.permissionBitmaps
+            .filter(x => Number.isInteger(x) && x >= 0 && x <= 0xffff)
+            .map(x => x & 0x1fff),
+        managedURLs: boundary.managedURLs.filter(url => {
+            const text = url.trim();
+            return text !== "" && text.length <= 1024 && !/[\s\u0000-\u001f]/.test(text);
+        }),
+    }));
+}
+
+function sanitizeApplication(app: Html5Application): Html5Application | null {
+    if (!validId(app.organizationId) || !validId(app.applicationId)) {
+        return null;
+    }
+    if (!Number.isInteger(app.controlCode) || app.controlCode < 0 || app.controlCode > 0xff) {
+        return null;
+    }
+    const url = app.url != null && /^https?:\/\//i.test(app.url) ? app.url : null;
+    return {
+        ...app,
+        priority: Number.isFinite(app.priority) ? Math.max(0, Math.min(0xff, Math.trunc(app.priority))) : 0,
+        url,
+        boundaries: sanitizeBoundaries(app.boundaries ?? []),
+    };
+}
+
+function sanitizeApplications(applications: Html5Application[]): Html5Application[] {
+    const byId = new Map<string, Html5Application>();
+    for (const raw of applications) {
+        const app = sanitizeApplication(raw);
+        if (app == null) {
+            continue;
+        }
+        const key = `${app.applicationType}:${app.organizationId}:${app.applicationId}`;
+        const previous = byId.get(key);
+        if (previous == null || app.priority >= previous.priority) {
+            byId.set(key, app);
+        }
+    }
+    return [...byId.values()];
+}
+
 function joinUrl(base: string | undefined, location: string | undefined): string | null {
     if (location == null) {
         return base ?? null;
@@ -106,7 +154,7 @@ export function parseXMLAIT(xml: string, source: string): Html5AIT | null {
             boundaries,
         });
     }
-    return { source, applications };
+    return { source, applications: sanitizeApplications(applications) };
 }
 
 /**
@@ -115,7 +163,7 @@ export function parseXMLAIT(xml: string, source: string): Html5AIT | null {
 export function convertAITSection(section: AITSection): Html5AIT {
     return {
         source: null,
-        applications: section.applications.map((app: AITApplication) => {
+        applications: sanitizeApplications(section.applications.map((app: AITApplication) => {
             const transports = [...app.transports, ...section.commonTransports];
             const transport = transports.find(t => app.transportProtocolLabels.length === 0 || app.transportProtocolLabels.includes(t.transportProtocolLabel)) ?? transports[0];
             let url: string | null = null;
@@ -132,7 +180,7 @@ export function convertAITSection(section: AITSection): Html5AIT {
                 url,
                 boundaries: app.boundaries,
             };
-        }),
+        })),
     };
 }
 

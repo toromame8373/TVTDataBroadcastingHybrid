@@ -8,6 +8,17 @@
 //   ARIB STD-B24 第四編 (AIT)
 
 import { romsoundData } from "../../web-bml/dist/client/romsound_data.js";
+import {
+    makeReservation,
+    normalizeReservations,
+    parseCompanionMessage,
+    parseEventReference,
+    removeReservation,
+    sameReservationTarget,
+    upsertReservation,
+    type Reservation,
+    type ReservationKind,
+} from "./receiver_features";
 
 type Profile = "hybridcast" | "bs4k";
 
@@ -44,6 +55,9 @@ type RuntimeConfig = {
     defaultResolution: { width: number, height: number },
     rpcUrl: string,
     debug: boolean,
+    browserVersion?: string,
+    refusedKeys?: string[],
+    eventMask?: number,
 };
 
 declare global {
@@ -263,6 +277,130 @@ declare global {
     }
 
     // ---------------------------------------------------------------
+    // 視聴・録画予約
+    // ---------------------------------------------------------------
+    let reservationCache: Reservation[] | null = null;
+    function currentRefDefaults() {
+        return {
+            originalNetworkId: eit?.originalNetworkId ?? config!.originalNetworkId,
+            transportStreamId: eit?.transportStreamId ?? config!.transportStreamId,
+            serviceId: eit?.serviceId ?? config!.serviceId,
+            eventId: null,
+            seriesId: null,
+        };
+    }
+    function eventTiming(ref: ReturnType<typeof parseEventReference>) {
+        if (ref == null || eit == null) {
+            return null;
+        }
+        if (ref.originalNetworkId !== eit.originalNetworkId
+            || ref.transportStreamId !== eit.transportStreamId
+            || ref.serviceId !== eit.serviceId) {
+            return null;
+        }
+        for (const info of [eit.present, eit.following]) {
+            if (info != null && (ref.eventId == null || info.eventId === ref.eventId)) {
+                return info;
+            }
+        }
+        return null;
+    }
+    function buildReservation(kind: ReservationKind, eventRef: any, startTime?: any, expireTime?: any): Reservation {
+        const reservation = makeReservation(kind, eventRef, currentRefDefaults(), startTime, undefined, expireTime);
+        if (reservation == null) {
+            raise("INVALID_PARAM_ERR");
+        }
+        const timing = eventTiming(reservation);
+        if (reservation.startTimeUnixMillis == null && timing?.startTimeUnixMillis != null) {
+            reservation.startTimeUnixMillis = timing.startTimeUnixMillis;
+        }
+        if (reservation.durationSeconds == null && timing?.durationSeconds != null) {
+            reservation.durationSeconds = timing.durationSeconds;
+        }
+        if (reservation.eventId == null && timing != null) {
+            reservation.eventId = timing.eventId;
+        }
+        return reservation;
+    }
+    function loadReservations(): Reservation[] {
+        if (reservationCache == null) {
+            reservationCache = normalizeReservations(rpc("reservationList"));
+        }
+        return reservationCache;
+    }
+    function saveReservations(list: Reservation[]) {
+        reservationCache = normalizeReservations(list);
+        rpc("reservationReplace", { reservations: reservationCache });
+    }
+    function scheduleReservation(kind: ReservationKind, eventRef: any, startTime?: any, expireTime?: any) {
+        requirePermission(PERM.RESERVE);
+        const reservation = buildReservation(kind, eventRef, startTime, expireTime);
+        saveReservations(upsertReservation(loadReservations(), reservation));
+    }
+    function unscheduleReservation(kind: ReservationKind, eventRef: any) {
+        requirePermission(PERM.RESERVE);
+        const reservation = buildReservation(kind, eventRef);
+        saveReservations(removeReservation(loadReservations(), reservation));
+    }
+    function isReservationScheduled(kind: ReservationKind, eventRef: any, startTime?: any, expireTime?: any): boolean {
+        requirePermission(PERM.RESERVE);
+        const reservation = buildReservation(kind, eventRef, startTime, expireTime);
+        return loadReservations().some(x => sameReservationTarget(x, reservation));
+    }
+
+    // ---------------------------------------------------------------
+    // 外部端末とのメッセージ連携
+    // ---------------------------------------------------------------
+    const companionListeners = new Set<(message: any) => void>();
+    on("companionMessage", ({ data }) => {
+        const message = parseCompanionMessage(data);
+        if (message == null) {
+            return;
+        }
+        for (const listener of [...companionListeners]) {
+            queueMicrotask(() => listener(message));
+        }
+        window.dispatchEvent(new CustomEvent("companionmessage", { detail: message }));
+    });
+    const companion = {
+        addMessageListener(listener: (message: any) => void) {
+            requirePermission(PERM.MISC);
+            if (typeof listener !== "function") {
+                raise("INVALID_PARAM_ERR");
+            }
+            companionListeners.add(listener);
+        },
+        removeMessageListener(listener?: (message: any) => void) {
+            if (listener == null) {
+                companionListeners.clear();
+            } else {
+                companionListeners.delete(listener);
+            }
+        },
+        sendMessage(message: any) {
+            requirePermission(PERM.MISC);
+            const parsed = parseCompanionMessage(message);
+            if (parsed == null) {
+                raise("INVALID_PARAM_ERR");
+            }
+            post({ type: "html5CompanionMessage", data: parsed });
+        },
+    };
+
+    // 識別子の接続・切断を反映する
+    on("deviceIdentifier", ({ identifierType, value, connected }) => {
+        const key = String(identifierType);
+        if (value == null || value === "") {
+            delete config!.deviceIdentifiers[key];
+        } else {
+            config!.deviceIdentifiers[key] = String(value);
+        }
+        window.dispatchEvent(new CustomEvent(connected ? "deviceidentifierconnected" : "deviceidentifierdisconnected", {
+            detail: { type: identifierType, value: value ?? null },
+        }));
+    });
+
+    // ---------------------------------------------------------------
     // 汎用イベントメッセージ (STD-0013 6.1.4.11 / STD-B62 3.3.12)
     // ---------------------------------------------------------------
     type GEMListener = { params: any, listener: (msg: any) => void, last?: string };
@@ -275,8 +413,12 @@ declare global {
         }
     })();
     function processEventMessages(data: { componentId: number, events: any[] }) {
+        const eventMask = config!.eventMask ?? 0xffff;
         for (const ev of data.events) {
             if (ev.type !== "immediateEvent" && ev.type !== "nptEvent") {
+                continue;
+            }
+            if ((eventMask & (ev.type === "immediateEvent" ? 1 : 2)) === 0) {
                 continue;
             }
             // event_msg_id: 上位8bit message_id, 下位8bit message_version
@@ -320,6 +462,9 @@ declare global {
     // StreamEventTarget
     // ---------------------------------------------------------------
     const streamEvent = {
+        getEventMask(): number {
+            return config!.eventMask ?? 0xffff;
+        },
         addGeneralEventMessageListener(params: any, listener: (msg: any) => void) {
             requirePermission(PERM.MISC);
             if (typeof listener !== "function") {
@@ -494,14 +639,59 @@ declare global {
         },
         tuneTo(service_ref: any, _resultCallback?: any, _options?: any) {
             requirePermission(PERM.MISC);
-            if (service_ref == null || typeof service_ref !== "object") {
+            const ref = parseEventReference(service_ref, currentRefDefaults());
+            if (ref == null) {
                 raise("INVALID_PARAM_ERR");
             }
-            const onid = service_ref.original_network_id ?? config!.originalNetworkId;
-            const tsid = service_ref.transport_stream_id ?? service_ref.tlv_stream_id ?? config!.transportStreamId;
-            const sid = service_ref.service_id ?? config!.serviceId;
-            post({ type: "html5Tune", originalNetworkId: onid, transportStreamId: tsid, serviceId: sid });
+            post({
+                type: "html5Tune",
+                originalNetworkId: ref.originalNetworkId,
+                transportStreamId: ref.transportStreamId,
+                serviceId: ref.serviceId,
+            });
         },
+        resolveEventReference(event_ref: any) {
+            const ref = parseEventReference(event_ref, currentRefDefaults());
+            if (ref == null) {
+                raise("INVALID_PARAM_ERR");
+            }
+            return serviceRef({
+                original_network_id: ref.originalNetworkId,
+                transport_stream_id: ref.transportStreamId,
+                tlv_stream_id: ref.transportStreamId,
+                service_id: ref.serviceId,
+                event_id: ref.eventId,
+                series_id: ref.seriesId,
+            });
+        },
+        getEventInformation(event_ref: any, callback?: (info: any) => void) {
+            requirePermission(PERM.EVENT_INFO);
+            const ref = parseEventReference(event_ref, currentRefDefaults());
+            if (ref == null) {
+                raise("INVALID_PARAM_ERR");
+            }
+            const timing = eventTiming(ref);
+            const info = timing == null ? null : {
+                ...serviceRef({
+                    original_network_id: ref.originalNetworkId,
+                    transport_stream_id: ref.transportStreamId,
+                    service_id: ref.serviceId,
+                }),
+                event_id: timing.eventId,
+                start_time: toDate(timing.startTimeUnixMillis),
+                duration: timing.durationSeconds == null ? null : timing.durationSeconds * 1000,
+                name: timing.eventName,
+                desc: timing.eventText,
+            };
+            if (typeof callback === "function") {
+                setTimeout(() => callback(info), 0);
+            }
+            return info;
+        },
+        getBrowserVersion(): string {
+            return config!.browserVersion ?? config!.systemInformation.browserversion;
+        },
+        companion,
         getCurrentEventInformation(callback: (info: any) => void) {
             requirePermission(PERM.EVENT_INFO);
             if (typeof callback !== "function") {
@@ -533,13 +723,42 @@ declare global {
             const r = rpc("isCommonEvent", service_ref);
             return !!r;
         },
-        // EPG予約 (未対応)
-        isScheduledToTune() { requirePermission(PERM.RESERVE); return false; },
-        scheduleToTune() { requirePermission(PERM.RESERVE); raise("MISC_ERR"); },
-        unscheduleToTune() { requirePermission(PERM.RESERVE); },
-        isScheduledToRecord() { requirePermission(PERM.RESERVE); return false; },
-        scheduleToRecord() { requirePermission(PERM.RESERVE); raise("MISC_ERR"); },
-        unscheduleToRecord() { requirePermission(PERM.RESERVE); },
+        isScheduledToTune(event_ref: any, startTime?: any) {
+            return isReservationScheduled("tune", event_ref, startTime);
+        },
+        scheduleToTune(event_ref: any, startTime?: any) {
+            scheduleReservation("tune", event_ref, startTime);
+        },
+        unscheduleToTune(event_ref: any) {
+            unscheduleReservation("tune", event_ref);
+        },
+        isScheduledToRecord(event_ref: any, startTime?: any) {
+            return isReservationScheduled("record", event_ref, startTime);
+        },
+        scheduleToRecord(event_ref: any, startTime?: any) {
+            scheduleReservation("record", event_ref, startTime);
+        },
+        unscheduleToRecord(event_ref: any) {
+            unscheduleReservation("record", event_ref);
+        },
+        isScheduledToTuneSeries(series_ref: any, expireDate?: any) {
+            return isReservationScheduled("tune", series_ref, undefined, expireDate);
+        },
+        scheduleToTuneSeries(series_ref: any, expireDate?: any) {
+            scheduleReservation("tune", series_ref, undefined, expireDate);
+        },
+        unscheduleToTuneSeries(series_ref: any) {
+            unscheduleReservation("tune", series_ref);
+        },
+        isScheduledToRecordSeries(series_ref: any, expireDate?: any) {
+            return isReservationScheduled("record", series_ref, undefined, expireDate);
+        },
+        scheduleToRecordSeries(series_ref: any, expireDate?: any) {
+            scheduleReservation("record", series_ref, undefined, expireDate);
+        },
+        unscheduleToRecordSeries(series_ref: any) {
+            unscheduleReservation("record", series_ref);
+        },
         confirmIPNetwork(destination: string, confirmType: number, timeout?: number): boolean {
             const r = rpc("confirmIPNetwork", { destination, confirmType, timeout: timeout ?? 5000 });
             return !!r;
@@ -632,6 +851,10 @@ declare global {
     }
 
     const handleKey = ({ name, action }: { name: string, action: string }) => {
+        if ((config.refusedKeys ?? []).includes(name)) {
+            post({ type: "html5KeyUnhandled", name, refused: true });
+            return;
+        }
         const group = keyToGroup.get(name);
         if (group == null || (keySetValue & (ks[group] ?? 0)) === 0) {
             post({ type: "html5KeyUnhandled", name });
@@ -786,6 +1009,9 @@ declare global {
     });
     const bmlCompat = {
         browserPseudo: {
+            getBrowserVersion(): string {
+                return config!.browserVersion ?? config!.systemInformation.browserversion;
+            },
             readPersistentArray(filename: string, structure?: string) {
                 requirePermission(PERM.NVRAM);
                 return rpc("readPersistentArray", { filename, structure }) ?? null;
