@@ -3,7 +3,7 @@ import { BMLBrowser, BMLBrowserFontFace, EPG, Indicator, IP, InputApplication, I
 import { decodeTS } from "web-bml/ts";
 import { CaptionPlayer } from "./caption_player";
 import { AITControlledAppHost, Html5AIT, Html5Application } from "./ait_controlled_app";
-import { fontStacks, makeReservation, normalizeReservations, parseEventReference, removeReservation, sameReservationTarget, upsertReservation, type Reservation } from "./receiver_features";
+import { fontStacksForMode, makeReservation, normalizeReservations, parseEventReference, removeReservation, resolveFontAssignmentMode, sameReservationTarget, upsertReservation, type Reservation } from "./receiver_features";
 
 declare global {
     interface Window {
@@ -84,11 +84,17 @@ const videoContainer = browserElement.querySelector(".arib-video-container") as 
 // BML文書が入る要素
 const contentElement = browserElement.querySelector(".data-broadcasting-browser-content") as HTMLElement;
 // BML用フォント
+// FontAssignmentMode設定 (起動URLのfontAssignment) で割り当てを切り替える
+// split: 丸ゴシック系と角ゴシック系を使い分ける (既定)
+// shared: 丸ゴシック系の1書体を共通で使う (太字のウェイトは保持する)
+const fontAssignmentMode = resolveFontAssignmentMode(params.get("fontAssignment"));
+const activeFontStacks = fontStacksForMode(fontAssignmentMode);
 const roundGothic: BMLBrowserFontFace = { source: "url('../dist/KosugiMaru-Regular.woff2'), local('Kosugi Maru'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
 const boldRoundGothic: BMLBrowserFontFace = { source: "url('../dist/KosugiMaru-Bold.woff2'), local('Kosugi Maru'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
-const squareGothic: BMLBrowserFontFace = { source: "url('../dist/Kosugi-Regular.woff2'), local('Kosugi'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
+const squareGothicFace: BMLBrowserFontFace = { source: "url('../dist/Kosugi-Regular.woff2'), local('Kosugi'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
+const squareGothic: BMLBrowserFontFace = fontAssignmentMode === "shared" ? roundGothic : squareGothicFace;
 const ccContainer = browserElement.querySelector(".arib-video-cc-container") as HTMLElement;
-const player = new CaptionPlayer(document.createElement("video"), ccContainer);
+const player = new CaptionPlayer(document.createElement("video"), ccContainer, activeFontStacks.roundGothic);
 // リモコン
 const remoteControl = new StatusBarIndicator(browserElement.querySelector(".remote-control-receiving-status")!, browserElement.querySelector(".remote-control-networking-status")!);
 
@@ -921,7 +927,7 @@ function onResized() {
     const s = Math.min(scaleX, scaleY);
     document.body.style.transform = `translate(${Math.ceil((contentWidth * s + windowWidth) / 2 - contentWidth * s)}px, ${Math.ceil((contentHeight * s + windowHeight) / 2 - contentHeight * s)}px) scale(${s})`;
     document.body.style.transformOrigin = `0px 0px`;
-    document.body.style.fontFamily = fontStacks.squareGothic;
+    document.body.style.fontFamily = activeFontStacks.squareGothic;
     const { left, top, right, bottom } = videoContainer.getBoundingClientRect();
     postMessage({
         type: "videoChanged",

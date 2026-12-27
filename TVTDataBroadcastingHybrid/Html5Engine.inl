@@ -1746,17 +1746,79 @@ static std::wstring SanitizeUserAgentPart(std::wstring value)
     return value;
 }
 
+// 設定値の比較用に前後の空白を取り除き、ASCII英字を小文字化する
+static std::wstring NormalizeSettingValue(std::wstring value)
+{
+    auto first = value.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos)
+    {
+        return {};
+    }
+    auto last = value.find_last_not_of(L" \t\r\n");
+    value = value.substr(first, last - first + 1);
+    for (auto&& c : value)
+    {
+        if (c >= L'A' && c <= L'Z')
+        {
+            c = (wchar_t)(c - L'A' + L'a');
+        }
+    }
+    return value;
+}
+
+// User-Agentの先頭に置く製品トークン用に空白をハイフンへ寄せる
+static std::wstring UserAgentProductToken(std::wstring value)
+{
+    for (auto&& c : value)
+    {
+        if (c == L' ' || c == L'\t')
+        {
+            c = L'-';
+        }
+    }
+    return value.empty() ? std::wstring(L"TVTest") : value;
+}
+
 std::wstring CDataBroadcastingWV2::BuildUserAgent(const std::string& profile, const std::wstring& baseUserAgent)
 {
     auto maker = SanitizeUserAgentPart(this->GetIniItem(L"Html5MakerId", L"00"));
     auto model = SanitizeUserAgentPart(this->GetIniItem(L"Html5ModelName", L"TVTest"));
     auto version = SanitizeUserAgentPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"));
+    // Html5UserAgentFormat: standard (既定) / detailed / token / legacy
+    // 未知の値はstandardとして扱う。Html5UserAgent等で全体を上書きした場合はそちらが優先される
+    auto format = NormalizeSettingValue(this->GetIniItem(L"Html5UserAgentFormat", L"standard"));
+    bool bs4k = profile == "bs4k";
+    std::wstring serviceName = bs4k ? L"A-PAB" : L"Hybridcast";
+    std::wstring resolution = bs4k ? L"4K,4K" : L"HD,4K";
+    if (format == L"detailed")
+    {
+        // 放送サービス情報と受信機情報を括弧内にまとめた詳細形式
+        return L"Mozilla/5.0 (Linux; " + serviceName + L"/1.0 (" + resolution + L";" + maker + L";" + model + L";" + version + L";0001;); "
+            + L"DataBroadcastBrowser/" + version + L" (" + maker + L";" + model + L";0001;0001); CC/JPN) "
+            + L"TVTDataBroadcastingHybrid/" + version;
+    }
+    if (format == L"token")
+    {
+        // 製品トークンを先頭に置く形式
+        return UserAgentProductToken(model) + L" " + serviceName + L"/1.0 (" + resolution + L";" + maker + L";" + model + L";0004;0001;) "
+            + L"TVTDataBroadcastingHybrid/" + version;
+    }
+    if (format == L"legacy")
+    {
+        // 製品トークンの後ろに通常のブラウザUser-Agentを続ける旧形式
+        std::wstring browser = baseUserAgent.empty()
+            ? std::wstring(L"Mozilla/5.0 (Linux) AppleWebKit/537.36 (KHTML, like Gecko)")
+            : baseUserAgent;
+        return UserAgentProductToken(model) + L" " + serviceName + L"/1.0 (" + resolution + L";" + maker + L";" + model + L";0;80;) "
+            + browser + L" TVTDataBroadcastingHybrid/" + version;
+    }
+    // standard: ブラウザ既定のUser-Agentの末尾に放送サービス情報を追加する従来形式
     std::wstring result = baseUserAgent;
     if (!result.empty())
     {
         result += L" ";
     }
-    if (profile == "bs4k")
+    if (bs4k)
     {
         result += L"A-PAB/1.0 (3840x2160;" + maker + L";" + model + L";" + version + L";)";
     }

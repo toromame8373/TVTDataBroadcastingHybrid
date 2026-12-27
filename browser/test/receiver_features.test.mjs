@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+    fontStacksForMode,
     makeReservation,
     normalizeReservations,
     parseCompanionMessage,
     parseEventReference,
     removeReservation,
+    resolveFontAssignmentMode,
     upsertReservation,
 } from "../src/receiver_features.ts";
 
@@ -39,4 +41,15 @@ test("companion messages require a plain type name", () => {
     assert.deepEqual(parseCompanionMessage('{"type":"key","name":"VK_ENTER"}'), { type: "key", name: "VK_ENTER" });
     assert.equal(parseCompanionMessage('{"type":"../x"}'), null);
     assert.equal(parseCompanionMessage("not json"), null);
+});
+
+test("font assignment mode defaults to split and shared uses one family", () => {
+    assert.equal(resolveFontAssignmentMode(undefined), "split");
+    assert.equal(resolveFontAssignmentMode("unknown"), "split");
+    assert.equal(resolveFontAssignmentMode(" Shared "), "shared");
+    const split = fontStacksForMode("split");
+    assert.notEqual(split.roundGothic, split.squareGothic);
+    const shared = fontStacksForMode("shared");
+    assert.equal(shared.squareGothic, shared.roundGothic);
+    assert.equal(shared.serif, shared.roundGothic);
 });

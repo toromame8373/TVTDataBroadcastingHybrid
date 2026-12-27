@@ -2074,6 +2074,11 @@ void CDataBroadcastingWV2::Tune()
             baseUrl += std::to_wstring(this->currentService.ServiceID);
             baseUrl += L"&networkId=";
             baseUrl += std::to_wstring(this->currentChannel.NetworkID);
+            // FontAssignmentMode: split (既定、書体を使い分ける) / shared (1書体共通)
+            // フォントはBMLブラウザ生成時に決まるため、起動URLで渡す
+            baseUrl += _wcsicmp(this->GetIniItem(L"FontAssignmentMode", L"split").c_str(), L"shared") == 0
+                ? L"&fontAssignment=shared"
+                : L"&fontAssignment=split";
             if (_wcsicmp(source.get(), baseUrl.c_str()))
             {
                 if (this->html5Active)

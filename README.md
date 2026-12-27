@@ -106,7 +106,9 @@ EnableHybridcast=1
 | `EnableNetwork` | 通信コンテンツを有効化（ハイブリッドキャストに必須） |
 | `EnableHybridcast` | ハイブリッドキャスト／ARIB-HTML5 の起動を有効化 |
 | `AutoStartBroadcastAIT` | TSで伝送されるAIT(0x74)のAUTOSTARTを自動起動 |
-| `Html5UserAgent` / `Html5UserAgentBS4K` | HTML5アプリに送るUser-Agent |
+| `Html5UserAgent` / `Html5UserAgentBS4K` | HTML5アプリに送るUser-Agent（全体を上書き） |
+| `Html5UserAgentFormat` | 既定User-Agentの組み立て形式。`standard`（既定、ブラウザ既定の末尾に追加）／`detailed`（放送サービス情報と受信機情報を括弧内にまとめる）／`token`（製品トークンを先頭に置く）／`legacy`（製品トークンの後ろにブラウザ既定を続ける） |
+| `FontAssignmentMode` | フォント割り当て。`split`（既定、丸ゴシック系と角ゴシック系を使い分ける）／`shared`（丸ゴシック系の1書体を共通で使う。太字のウェイトは保持） |
 | `Html5KeyCodes` / `Html5KeySetValues` | リモコンキーコードの上書き |
 | `BroadcastObjectTypes` | 放送映像objectとして扱うMIMEタイプ |
 | `Html5Debug` | 1でHTML5エンジンのDevToolsとログを有効化 |

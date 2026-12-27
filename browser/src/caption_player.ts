@@ -8,13 +8,13 @@ export class CaptionPlayer extends VideoPlayer {
     svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     superSVG = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     captionOption: SVGProviderOption;
-    public constructor(video: HTMLVideoElement, container: HTMLElement) {
+    public constructor(video: HTMLVideoElement, container: HTMLElement, normalFont: string = fontStacks.roundGothic) {
         super(video, container);
         this.scale(1);
         this.container.append(this.svg);
         this.container.append(this.superSVG);
         this.captionOption = {
-            normalFont: fontStacks.roundGothic,
+            normalFont,
             forceStrokeColor: true,
         };
     }

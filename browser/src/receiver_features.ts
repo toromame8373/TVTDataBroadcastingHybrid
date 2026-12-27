@@ -185,10 +185,35 @@ export function parseCompanionMessage(value: unknown): CompanionMessage | null {
     return message as CompanionMessage;
 }
 
+// フォント割り当てモード
+// split: 丸ゴシック系と角ゴシック系を使い分ける (既定)
+// shared: 丸ゴシック系の1書体を共通で使う (太字のウェイトは保持する)
+export type FontAssignmentMode = "split" | "shared";
+
+export function resolveFontAssignmentMode(value: unknown): FontAssignmentMode {
+    return typeof value === "string" && value.trim().toLowerCase() === "shared" ? "shared" : "split";
+}
+
+const roundGothicStack = "'Kosugi Maru', 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif";
+const squareGothicStack = "Kosugi, 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif";
+
 export const fontStacks = {
-    roundGothic: "'Kosugi Maru', 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif",
-    boldRoundGothic: "'Kosugi Maru', 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif",
-    squareGothic: "Kosugi, 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif",
-    serif: "'Kosugi Maru', 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif",
+    roundGothic: roundGothicStack,
+    boldRoundGothic: roundGothicStack,
+    squareGothic: squareGothicStack,
+    serif: roundGothicStack,
     monospace: "Kosugi, 'Yu Gothic UI', 'Meiryo UI', Meiryo, monospace",
 } as const;
+
+export function fontStacksForMode(mode: FontAssignmentMode) {
+    if (mode === "shared") {
+        return {
+            roundGothic: roundGothicStack,
+            boldRoundGothic: roundGothicStack,
+            squareGothic: roundGothicStack,
+            serif: roundGothicStack,
+            monospace: "'Kosugi Maru', 'Yu Gothic UI', 'Meiryo UI', Meiryo, monospace",
+        } as const;
+    }
+    return fontStacks;
+}
