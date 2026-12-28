@@ -3,7 +3,7 @@ import { BMLBrowser, BMLBrowserFontFace, EPG, Indicator, IP, InputApplication, I
 import { decodeTS } from "web-bml/ts";
 import { CaptionPlayer } from "./caption_player";
 import { AITControlledAppHost, Html5AIT, Html5Application } from "./ait_controlled_app";
-import { bmlFontSources, fontStacksForMode, localFontFaceCss, makeReservation, normalizeReservations, parseEventReference, removeReservation, resolveFontAssignmentMode, sameReservationTarget, upsertReservation, type Reservation } from "./receiver_features";
+import { bmlFontSources, extractCastNames, fontStacksForMode, localFontFaceCss, makeReservation, normalizeReservations, parseEventReference, programBadges, removeReservation, resolveFontAssignmentMode, sameReservationTarget, upsertReservation, type ProgramDetailSummary, type Reservation } from "./receiver_features";
 
 declare global {
     interface Window {
@@ -171,6 +171,38 @@ function appendOverlayLinks(root: HTMLElement, links: OverlayLink[] | undefined)
         });
         root.append(anchor);
     }
+}
+
+function appendBadges(root: HTMLElement, program: ProgramDetailSummary | undefined) {
+    if (!program) {
+        return;
+    }
+    const badges = programBadges(program);
+    if (badges.length === 0) {
+        return;
+    }
+    const row = document.createElement("div");
+    row.style.cssText = "margin-top:8px";
+    for (const badge of badges) {
+        const chip = document.createElement("span");
+        chip.textContent = badge;
+        chip.style.cssText = "display:inline-block;border:1px solid rgba(255,255,255,0.6);"
+            + "border-radius:999px;padding:1px 12px;margin-right:8px;font-size:20px";
+        row.append(chip);
+    }
+    root.append(row);
+}
+
+function appendLogo(root: HTMLElement, logoDataUrl: string | undefined) {
+    if (!logoDataUrl || !logoDataUrl.startsWith("data:image/bmp;base64,")) {
+        return;
+    }
+    const img = document.createElement("img");
+    img.src = logoDataUrl;
+    img.alt = "";
+    // ロゴは16:9で表示すると本来の比率になる
+    img.style.cssText = "height:54px;width:96px;object-fit:contain;vertical-align:middle;margin-right:16px";
+    root.prepend(img);
 }
 
 const epg: EPG = {
@@ -843,6 +875,8 @@ type ToWebViewMessage = {
     timeRange?: string,
     progressPercent?: number,
     signalLabel?: string,
+    program?: ProgramDetailSummary,
+    logoDataUrl?: string,
     timeoutMs?: number,
 } | {
     // 番組表からの案内カード（データ放送の案内表示に相当）
@@ -855,6 +889,15 @@ type ToWebViewMessage = {
     timeRange?: string,
     note?: string,
     links?: OverlayLink[],
+    program?: ProgramDetailSummary,
+    logoDataUrl?: string,
+    recommendations?: { title?: string, timeRange?: string }[],
+    timeoutMs?: number,
+} | {
+    // おすすめ・履歴・予約・録画の一覧表示
+    type: "infoList",
+    title: string,
+    lines?: string[],
     timeoutMs?: number,
 } | {
     type: "hideInfoOverlay",
@@ -1036,6 +1079,7 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
                 [data.serviceName, data.channelName].filter((x) => x).join("  "),
                 30, true,
             );
+            appendLogo(head, data.logoDataUrl);
             root.append(head);
             if (data.title) {
                 root.append(overlayLine(data.title, 34, true));
@@ -1059,10 +1103,13 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
                 barOuter.append(barInner);
                 root.append(barOuter);
             }
+            appendBadges(root, data.program);
         }, data.timeoutMs ?? 5000);
     } else if (data.type === "programCard") {
         showInfoOverlay((root) => {
-            root.append(overlayLine(data.serviceName, 26, true));
+            const serviceLine = overlayLine(data.serviceName, 26, true);
+            appendLogo(serviceLine, data.logoDataUrl);
+            root.append(serviceLine);
             root.append(overlayLine(data.title, 36, true));
             const meta = [data.timeRange, data.genreName].filter((x) => x).join("  ");
             if (meta) {
@@ -1073,13 +1120,33 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
                 }
                 root.append(metaLine);
             }
+            appendBadges(root, data.program);
             if (data.text) {
                 root.append(overlayLine(data.text.slice(0, 300), 24));
+            }
+            const cast = extractCastNames(data.program?.extendedText);
+            if (cast.length > 0) {
+                root.append(overlayLine(`出演: ${cast.join("、")}`, 22));
+            }
+            const related = (data.recommendations ?? [])
+                .filter((r) => r.title && r.title !== data.title)
+                .slice(0, 3);
+            if (related.length > 0) {
+                root.append(overlayLine(
+                    "おすすめ: " + related.map((r) => `${r.timeRange ?? ""} ${r.title}`).join(" / "),
+                    22));
             }
             if (data.note) {
                 root.append(overlayLine(data.note, 22));
             }
             appendOverlayLinks(root, data.links);
+        }, data.timeoutMs ?? 15000);
+    } else if (data.type === "infoList") {
+        showInfoOverlay((root) => {
+            root.append(overlayLine(data.title, 30, true));
+            for (const line of (data.lines ?? []).slice(0, 15)) {
+                root.append(overlayLine(line, 24));
+            }
         }, data.timeoutMs ?? 15000);
     } else if (data.type === "hideInfoOverlay") {
         hideInfoOverlay();

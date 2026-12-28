@@ -14,6 +14,9 @@
 #include <shellapi.h>
 #include <psapi.h>
 #include <map>
+#include <set>
+#include <functional>
+#include <chrono>
 #include <sstream>
 #include <algorithm>
 #include <winscard.h>
@@ -38,6 +41,10 @@
 #define IDC_KEY_VCR_TRACK_PREV 1107
 #define IDC_STOP_HTML5 1108
 #define IDC_SHOW_CHANNEL_BANNER 1109
+#define IDC_SHOW_RECOMMENDATIONS 1110
+#define IDC_SHOW_VIEWING_HISTORY 1111
+#define IDC_SHOW_RESERVATIONS 1112
+#define IDC_SHOW_RECORDINGS 1113
 // 番組表コマンド／メニュー用ID (プラグインコマンドIDとは別空間)
 #define ID_PROGRAMGUIDE_DATA_INFO 1
 #define ID_PROGRAMGUIDE_MENU_DATA_INFO 1
@@ -601,6 +608,15 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     nlohmann::json StreamingLinksJson(const std::string& title);
     void ShowChannelBanner();
     void ShowProgramCard(const TVTest::ProgramGuideProgramInfo& program, bool tuneToDataBroadcasting);
+    nlohmann::json RecommendationsJson(size_t limit);
+    nlohmann::json ReservationsJson();
+    nlohmann::json FavoritesJson();
+    nlohmann::json RecordingsJson();
+    void ShowInfoList(const std::string& title, const nlohmann::json& lines, int timeoutMs);
+    void ShowRecommendations();
+    void ShowViewingHistoryList();
+    void ShowReservationList();
+    void ShowRecordingList();
     UINT programGuideMenuBase = 0;
     void QueueCompanionMessage(const nlohmann::json& message);
     void ProcessCompanionQueue();
@@ -897,6 +913,10 @@ bool CDataBroadcastingWV2::Initialize()
     // HTML5アプリケーションの手動終了 (AUTOSTARTの即再起動を抑止する)
     m_pApp->RegisterCommand(IDC_STOP_HTML5, L"StopHtml5", L"HTML5アプリ終了");
     m_pApp->RegisterCommand(IDC_SHOW_CHANNEL_BANNER, L"ShowChannelBanner", L"チャンネルバナー表示");
+    m_pApp->RegisterCommand(IDC_SHOW_RECOMMENDATIONS, L"ShowRecommendations", L"おすすめ番組表示");
+    m_pApp->RegisterCommand(IDC_SHOW_VIEWING_HISTORY, L"ShowViewingHistory", L"視聴履歴表示");
+    m_pApp->RegisterCommand(IDC_SHOW_RESERVATIONS, L"ShowReservations", L"予約一覧表示");
+    m_pApp->RegisterCommand(IDC_SHOW_RECORDINGS, L"ShowRecordings", L"録画一覧表示");
     // 番組表の番組に対するコマンド (ダブルクリックやキーに割り当て可能)。
     // 番組表でdボタンを押したときのデータ放送／案内表示に相当する入口。
     {
@@ -2619,6 +2639,18 @@ bool CDataBroadcastingWV2::OnCommand(int ID)
             return true;
         case IDC_SHOW_CHANNEL_BANNER:
             this->ShowChannelBanner();
+            return true;
+        case IDC_SHOW_RECOMMENDATIONS:
+            this->ShowRecommendations();
+            return true;
+        case IDC_SHOW_VIEWING_HISTORY:
+            this->ShowViewingHistoryList();
+            return true;
+        case IDC_SHOW_RESERVATIONS:
+            this->ShowReservationList();
+            return true;
+        case IDC_SHOW_RECORDINGS:
+            this->ShowRecordingList();
             return true;
         }
     }

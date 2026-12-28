@@ -2591,6 +2591,163 @@ std::string FoldSearchText(const std::string& value)
     }
     return result;
 }
+
+// EPG詳細の付加情報 (拡張テキスト・音声・映像・関連番組等) をJSONへ足す。
+void AddEpgDetail(nlohmann::json& program, const TVTest::EpgEventInfo* event)
+{
+    if (!event)
+    {
+        return;
+    }
+    if (event->pszEventExtendedText)
+    {
+        program["extendedText"] = wstrToUTF8String(event->pszEventExtendedText);
+    }
+    program["freeCaMode"] = (int)event->FreeCaMode;
+    program["runningStatus"] = (int)event->RunningStatus;
+    program["videoCount"] = (int)event->VideoListLength;
+    program["eventGroupCount"] = (int)event->EventGroupListLength;
+    nlohmann::json audio = nlohmann::json::array();
+    for (int i = 0; i < event->AudioListLength && event->AudioList; i++)
+    {
+        auto* a = event->AudioList[i];
+        if (!a)
+        {
+            continue;
+        }
+        nlohmann::json item = {
+            { "componentType", (int)a->ComponentType },
+            { "flags", (int)a->Flags },
+        };
+        if (a->pszText)
+        {
+            item["text"] = wstrToUTF8String(a->pszText);
+        }
+        audio.push_back(item);
+    }
+    program["audio"] = audio;
+    nlohmann::json groups = nlohmann::json::array();
+    for (int i = 0; i < event->EventGroupListLength && event->EventGroupList; i++)
+    {
+        auto* g = event->EventGroupList[i];
+        if (!g)
+        {
+            continue;
+        }
+        nlohmann::json events = nlohmann::json::array();
+        for (int j = 0; j < g->EventListLength && g->EventList; j++)
+        {
+            auto& e = g->EventList[j];
+            events.push_back({
+                { "originalNetworkId", (int)e.NetworkID },
+                { "transportStreamId", (int)e.TransportStreamID },
+                { "serviceId", (int)e.ServiceID },
+                { "eventId", (int)e.EventID },
+            });
+        }
+        groups.push_back({ { "groupType", (int)g->GroupType }, { "events", events } });
+    }
+    program["eventGroups"] = groups;
+}
+
+// 局ロゴ (本体保持分) をBMPのbase64 data URLにする。無ければ空。
+std::string LogoDataUrl(TVTest::CTVTestApp* app, WORD networkId, WORD serviceId)
+{
+    UINT available = app->GetAvailableLogoType(networkId, serviceId);
+    if (available == 0)
+    {
+        return std::string();
+    }
+    int type = 5;
+    while (type > 0 && !(available & (1u << type)))
+    {
+        type--;
+    }
+    HBITMAP bitmap = app->GetLogo(networkId, serviceId, (BYTE)type);
+    if (!bitmap)
+    {
+        return std::string();
+    }
+    std::string result;
+    BITMAP bm = {};
+    if (GetObjectW(bitmap, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0
+        && bm.bmBitsPixel >= 24)
+    {
+        int width = bm.bmWidth;
+        int height = bm.bmHeight;
+        int rowBytes = ((width * 3 + 3) / 4) * 4;
+        std::vector<BYTE> pixels((size_t)rowBytes * height, 0);
+        BITMAPINFOHEADER header = {};
+        header.biSize = sizeof(header);
+        header.biWidth = width;
+        header.biHeight = -height;
+        header.biPlanes = 1;
+        header.biBitCount = 24;
+        header.biCompression = BI_RGB;
+        HDC dc = GetDC(nullptr);
+        int lines = dc ? GetDIBits(dc, bitmap, 0, height, pixels.data(),
+            (BITMAPINFO*)&header, DIB_RGB_COLORS) : 0;
+        if (dc)
+        {
+            ReleaseDC(nullptr, dc);
+        }
+        if (lines == height)
+        {
+            std::vector<BYTE> file;
+            auto put16 = [&file](uint16_t v) {
+                file.push_back((BYTE)(v & 0xff));
+                file.push_back((BYTE)(v >> 8));
+            };
+            auto put32 = [&file](uint32_t v) {
+                file.push_back((BYTE)(v & 0xff));
+                file.push_back((BYTE)((v >> 8) & 0xff));
+                file.push_back((BYTE)((v >> 16) & 0xff));
+                file.push_back((BYTE)((v >> 24) & 0xff));
+            };
+            uint32_t dataSize = (uint32_t)pixels.size();
+            file.push_back('B');
+            file.push_back('M');
+            put32(14 + 40 + dataSize);
+            put16(0);
+            put16(0);
+            put32(14 + 40);
+            put32(40);
+            put32((uint32_t)width);
+            put32((uint32_t)height);
+            put16(1);
+            put16(24);
+            put32(0);
+            put32(dataSize);
+            put32(0);
+            put32(0);
+            put32(0);
+            put32(0);
+            // BMPは下から上の行順
+            for (int y = height - 1; y >= 0; y--)
+            {
+                file.insert(file.end(), pixels.begin() + (size_t)y * rowBytes,
+                    pixels.begin() + (size_t)(y + 1) * rowBytes);
+            }
+            static const char* b64 =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string encoded;
+            for (size_t i = 0; i < file.size(); i += 3)
+            {
+                uint32_t v = (uint32_t)file[i] << 16;
+                int remain = (int)std::min<size_t>(3, file.size() - i);
+                if (remain > 1) { v |= (uint32_t)file[i + 1] << 8; }
+                if (remain > 2) { v |= file[i + 2]; }
+                encoded += b64[(v >> 18) & 63];
+                encoded += b64[(v >> 12) & 63];
+                encoded += remain > 1 ? b64[(v >> 6) & 63] : '=';
+                encoded += remain > 2 ? b64[v & 63] : '=';
+            }
+            result = "data:image/bmp;base64," + encoded;
+        }
+    }
+    DeleteObject(bitmap);
+    return result;
+}
 } // namespace
 
 void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
@@ -2609,6 +2766,67 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
     snapshot["transportStreamId"] = (int)this->currentChannel.TransportStreamID;
     snapshot["serviceId"] = (int)this->currentService.ServiceID;
     snapshot["updatedAtUnixMillis"] = UnixMillisNow();
+    snapshot["subtitleAvailable"] = this->currentService.SubtitlePID != 0;
+    snapshot["audioStreamCount"] = (int)this->currentService.NumAudioPIDs;
+    snapshot["logoAvailableTypes"] =
+        (int)this->m_pApp->GetAvailableLogoType(
+            this->currentChannel.NetworkID, this->currentService.ServiceID);
+    {
+        TVTest::VideoInfo video = {};
+        video.Size = sizeof(video);
+        if (this->m_pApp->GetVideoInfo(&video) && video.Width > 0)
+        {
+            snapshot["video"] = {
+                { "width", video.Width },
+                { "height", video.Height },
+                { "xAspect", video.XAspect },
+                { "yAspect", video.YAspect },
+            };
+        }
+        TVTest::AudioInfo audioInfo = {};
+        audioInfo.Size = sizeof(audioInfo);
+        if (this->m_pApp->GetAudioInfo(&audioInfo))
+        {
+            snapshot["audioInfo"] = {
+                { "frequency", (long long)audioInfo.Frequency },
+                { "originalChannelCount", (int)audioInfo.OriginalChannelCount },
+                { "outputChannelCount", (int)audioInfo.OutputChannelCount },
+                { "dualMono", (audioInfo.Status & TVTest::AUDIO_INFO_STATUS_DUAL_MONO) != 0 },
+            };
+        }
+        TVTest::RecordStatusInfo record = {};
+        record.Size = sizeof(record);
+        if (this->m_pApp->GetRecordStatus(&record))
+        {
+            snapshot["recordStatus"] = {
+                { "status", (long long)record.Status },
+                { "recordTimeMs", (long long)record.RecordTime },
+                { "pauseTimeMs", (long long)record.PauseTime },
+            };
+        }
+        TVTest::EpgCaptureStatusInfo capture = {};
+        capture.Size = sizeof(capture);
+        capture.NetworkID = this->currentChannel.NetworkID;
+        capture.TransportStreamID = this->currentChannel.TransportStreamID;
+        capture.ServiceID = this->currentService.ServiceID;
+        capture.Status = TVTest::EPG_CAPTURE_STATUS_SCHEDULEBASICCOMPLETED
+            | TVTest::EPG_CAPTURE_STATUS_SCHEDULEEXTENDEDCOMPLETED
+            | TVTest::EPG_CAPTURE_STATUS_HASSCHEDULEBASIC
+            | TVTest::EPG_CAPTURE_STATUS_HASSCHEDULEEXTENDED;
+        if (this->m_pApp->GetEpgCaptureStatus(&capture))
+        {
+            snapshot["epgCapture"] = {
+                { "basicCompleted",
+                  (capture.Status & TVTest::EPG_CAPTURE_STATUS_SCHEDULEBASICCOMPLETED) != 0 },
+                { "extendedCompleted",
+                  (capture.Status & TVTest::EPG_CAPTURE_STATUS_SCHEDULEEXTENDEDCOMPLETED) != 0 },
+                { "hasBasic",
+                  (capture.Status & TVTest::EPG_CAPTURE_STATUS_HASSCHEDULEBASIC) != 0 },
+                { "hasExtended",
+                  (capture.Status & TVTest::EPG_CAPTURE_STATUS_HASSCHEDULEEXTENDED) != 0 },
+            };
+        }
+    }
 
     // 信号状態
     {
@@ -2673,6 +2891,8 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
                 program["genreName"] = kGenreTable[genre & 0x0f].name;
                 program["genreColor"] = kGenreTable[genre & 0x0f].color;
             }
+            AddEpgDetail(program, event);
+            program["subtitleAvailable"] = this->currentService.SubtitlePID != 0;
             this->m_pApp->FreeEpgEventInfo(event);
         }
         return program;
@@ -2722,6 +2942,7 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
                     item["genreName"] = kGenreTable[genre & 0x0f].name;
                     item["genreColor"] = kGenreTable[genre & 0x0f].color;
                 }
+                AddEpgDetail(item, event);
                 cache.push_back(item);
             }
             this->m_pApp->FreeEpgEventList(&list);
@@ -2768,6 +2989,7 @@ nlohmann::json CDataBroadcastingWV2::SearchEpgCache(const std::string& query, in
         }
         std::string haystack = FoldSearchText(
             item.value("title", std::string()) + " " + item.value("text", std::string())
+            + " " + item.value("extendedText", std::string())
             + " " + item.value("genreName", std::string()));
         bool match = true;
         for (auto&& keyword : keywords)
@@ -2928,6 +3150,9 @@ void CDataBroadcastingWV2::ShowChannelBanner()
         { "timeRange", program.is_object() ? program.value("timeRange", std::string()) : "" },
         { "progressPercent", progress },
         { "signalLabel", snapshot.contains("signal") ? snapshot["signal"].value("label", std::string()) : "" },
+        { "program", program },
+        { "logoDataUrl", LogoDataUrl(this->m_pApp, this->currentChannel.NetworkID,
+              this->currentService.ServiceID) },
         { "timeoutMs", (int)this->GetIniItem(L"ChannelBannerTimeoutMs", 5000) },
     };
     auto wjson = utf8StrToWString(msg.dump().c_str());
@@ -2951,6 +3176,7 @@ void CDataBroadcastingWV2::ShowProgramCard(
     std::string text;
     std::string genreName;
     std::string genreColor;
+    nlohmann::json detail = nlohmann::json::object();
     TVTest::EpgEventQueryInfo query = {};
     query.NetworkID = program.NetworkID;
     query.TransportStreamID = program.TransportStreamID;
@@ -2966,7 +3192,10 @@ void CDataBroadcastingWV2::ShowProgramCard(
             int genre = event->ContentList[0].ContentNibbleLevel1 & 0x0f;
             genreName = kGenreTable[genre].name;
             genreColor = kGenreTable[genre].color;
+            detail["genreLevel1"] = genre;
         }
+        AddEpgDetail(detail, event);
+        detail["subtitleAvailable"] = sameService && this->currentService.SubtitlePID != 0;
         this->m_pApp->FreeEpgEventInfo(event);
     }
 
@@ -3012,10 +3241,405 @@ void CDataBroadcastingWV2::ShowProgramCard(
         { "timeRange", FormatClockJst(startMs) + "–" + FormatClockJst(endMs) },
         { "note", note },
         { "links", this->StreamingLinksJson(title) },
+        { "program", detail },
+        { "logoDataUrl", sameService
+              ? LogoDataUrl(this->m_pApp, program.NetworkID, program.ServiceID)
+              : std::string() },
+        { "recommendations", this->RecommendationsJson(5) },
         { "timeoutMs", 15000 },
     };
     auto wjson = utf8StrToWString(msg.dump().c_str());
     this->webView->PostWebMessageAsJson(wjson.c_str());
+}
+
+
+nlohmann::json CDataBroadcastingWV2::RecommendationsJson(size_t limit)
+{
+    // 視聴履歴のサービス傾向と、予約済み番組のジャンル傾向から自前生成する。
+    // 対象は現在サービスのEPGキャッシュ。外部データは使わない。
+    this->RefreshReceiverSnapshot(false);
+    this->LoadViewingHistory();
+    this->LoadReservations();
+    nlohmann::json cache;
+    nlohmann::json history;
+    {
+        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+        cache = this->epgCache;
+        history = this->viewingHistory;
+    }
+    nlohmann::json reservations;
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        reservations = this->reservations;
+    }
+    std::map<int, int> genreScore;
+    std::set<int> reservedEventIds;
+    for (auto&& reservation : reservations)
+    {
+        if (reservation.is_object() && reservation.contains("eventId")
+            && reservation["eventId"].is_number())
+        {
+            reservedEventIds.insert(reservation["eventId"].get<int>());
+        }
+    }
+    for (auto&& item : cache)
+    {
+        if (reservedEventIds.count(item.value("eventId", -1)))
+        {
+            genreScore[item.value("genreLevel1", -1)] += 3;
+        }
+    }
+    int serviceWatchCount = 0;
+    std::string serviceName = wstrToUTF8String(this->currentService.szServiceName);
+    for (auto&& entry : history)
+    {
+        if (entry.value("serviceName", std::string()) == serviceName)
+        {
+            serviceWatchCount = entry.value("watchCount", 0);
+        }
+    }
+    long long now = UnixMillisNow();
+    struct Scored { int score; long long start; nlohmann::json item; };
+    std::vector<Scored> scored;
+    for (auto&& item : cache)
+    {
+        long long start = item.value("startTimeUnixMillis", 0LL);
+        long long duration = item.value("durationSeconds", 0LL);
+        if (start + duration * 1000 <= now)
+        {
+            continue;
+        }
+        int score = 0;
+        nlohmann::json reasons = nlohmann::json::array();
+        if (serviceWatchCount > 0)
+        {
+            score += std::min(20, serviceWatchCount * 2);
+            reasons.push_back("よく見るサービス");
+        }
+        int genre = item.value("genreLevel1", -1);
+        if (genreScore[genre] > 0 && !reservedEventIds.count(item.value("eventId", -1)))
+        {
+            score += std::min(15, genreScore[genre] * 2);
+            reasons.push_back(std::string("予約傾向: ")
+                + item.value("genreName", std::string()));
+        }
+        if (score == 0)
+        {
+            continue;
+        }
+        if (start <= now)
+        {
+            score += 5;
+            reasons.push_back("放送中");
+        }
+        else if (start - now <= 3600LL * 1000)
+        {
+            score += 3;
+            reasons.push_back("まもなく開始");
+        }
+        nlohmann::json out = item;
+        out.erase("extendedText");
+        out["score"] = score;
+        out["reasons"] = reasons;
+        scored.push_back({ score, start, out });
+    }
+    std::sort(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) {
+        return a.score != b.score ? a.score > b.score : a.start < b.start;
+    });
+    nlohmann::json results = nlohmann::json::array();
+    for (auto&& entry : scored)
+    {
+        if (results.size() >= std::min<size_t>(limit, 50))
+        {
+            break;
+        }
+        results.push_back(entry.item);
+    }
+    return results;
+}
+
+nlohmann::json CDataBroadcastingWV2::ReservationsJson()
+{
+    this->LoadReservations();
+    nlohmann::json reservations;
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        reservations = this->reservations;
+    }
+    nlohmann::json cache;
+    {
+        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+        cache = this->epgCache;
+    }
+    nlohmann::json results = nlohmann::json::array();
+    for (auto&& reservation : reservations)
+    {
+        if (!reservation.is_object())
+        {
+            continue;
+        }
+        nlohmann::json item = reservation;
+        int eventId = item.value("eventId", -1);
+        for (auto&& program : cache)
+        {
+            if (program.value("eventId", -2) == eventId)
+            {
+                item["title"] = program.value("title", std::string());
+                item["timeRange"] = program.value("timeRange", std::string());
+                item["genreName"] = program.value("genreName", std::string());
+                break;
+            }
+        }
+        results.push_back(item);
+    }
+    std::sort(results.begin(), results.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+        return a.value("startTimeUnixMillis", 0LL) < b.value("startTimeUnixMillis", 0LL);
+    });
+    return results;
+}
+
+nlohmann::json CDataBroadcastingWV2::FavoritesJson()
+{
+    nlohmann::json results = nlohmann::json::array();
+    TVTest::FavoriteList list = {};
+    list.Size = sizeof(list);
+    if (!this->m_pApp->GetFavoriteList(&list))
+    {
+        return results;
+    }
+    std::function<void(const TVTest::FavoriteItemInfo*, DWORD)> walk =
+        [&](const TVTest::FavoriteItemInfo* items, DWORD count) {
+            for (DWORD i = 0; items && i < count && results.size() < 500; i++)
+            {
+                auto& item = items[i];
+                if (item.Type == TVTest::FAVORITE_ITEM_TYPE_FOLDER)
+                {
+                    walk(item.Folder.ItemList, item.Folder.ItemCount);
+                }
+                else if (item.Type == TVTest::FAVORITE_ITEM_TYPE_CHANNEL)
+                {
+                    results.push_back({
+                        { "name", item.pszName ? wstrToUTF8String(item.pszName) : "" },
+                        { "space", item.Channel.Space },
+                        { "channel", item.Channel.Channel },
+                        { "channelNo", item.Channel.ChannelNo },
+                        { "originalNetworkId", (int)item.Channel.NetworkID },
+                        { "transportStreamId", (int)item.Channel.TransportStreamID },
+                        { "serviceId", (int)item.Channel.ServiceID },
+                    });
+                }
+            }
+        };
+    walk(list.ItemList, list.ItemCount);
+    this->m_pApp->FreeFavoriteList(&list);
+    return results;
+}
+
+nlohmann::json CDataBroadcastingWV2::RecordingsJson()
+{
+    // ini RecordingDirectory 配下の録画ファイル一覧。削除はしない。
+    // RecordingCleanupThresholdGB を下回ったら古い順の削除候補名だけ返す。
+    nlohmann::json result = {
+        { "directory", "" },
+        { "recordings", nlohmann::json::array() },
+        { "cleanupCandidates", nlohmann::json::array() },
+    };
+    auto directory = this->GetIniItem(L"RecordingDirectory", L"");
+    if (directory.empty())
+    {
+        result["note"] = "RecordingDirectory が未設定です";
+        return result;
+    }
+    result["directory"] = wstrToUTF8String(directory.c_str());
+    struct Entry { std::string name; long long size; long long modifiedMs; };
+    std::vector<Entry> entries;
+    std::error_code ec;
+    for (auto& entry : std::filesystem::directory_iterator(directory, ec))
+    {
+        if (entries.size() >= 1000 || !entry.is_regular_file(ec))
+        {
+            continue;
+        }
+        auto ext = entry.path().extension().wstring();
+        for (auto& c : ext)
+        {
+            c = (WCHAR)std::towlower(c);
+        }
+        if (ext != L".ts" && ext != L".m2ts" && ext != L".mp4" && ext != L".mkv")
+        {
+            continue;
+        }
+        long long modifiedMs = 0;
+        auto writeTime = entry.last_write_time(ec);
+        if (!ec)
+        {
+            modifiedMs = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                writeTime.time_since_epoch()).count();
+        }
+        entries.push_back({
+            wstrToUTF8String(entry.path().filename().wstring().c_str()),
+            (long long)entry.file_size(ec),
+            modifiedMs,
+        });
+    }
+    std::sort(entries.begin(), entries.end(),
+        [](const Entry& a, const Entry& b) { return a.modifiedMs > b.modifiedMs; });
+    for (auto&& entry : entries)
+    {
+        if (result["recordings"].size() >= 200)
+        {
+            break;
+        }
+        result["recordings"].push_back({
+            { "fileName", entry.name },
+            { "sizeBytes", entry.size },
+            { "modifiedMs", entry.modifiedMs },
+        });
+    }
+    ULARGE_INTEGER freeBytes = {};
+    if (GetDiskFreeSpaceExW(directory.c_str(), &freeBytes, nullptr, nullptr))
+    {
+        result["freeBytes"] = (long long)freeBytes.QuadPart;
+        long long thresholdGb = this->GetIniItem(L"RecordingCleanupThresholdGB", 0);
+        long long threshold = thresholdGb * 1024LL * 1024 * 1024;
+        if (threshold > 0 && (long long)freeBytes.QuadPart < threshold)
+        {
+            long long needed = threshold - (long long)freeBytes.QuadPart;
+            std::sort(entries.begin(), entries.end(),
+                [](const Entry& a, const Entry& b) { return a.modifiedMs < b.modifiedMs; });
+            for (auto&& entry : entries)
+            {
+                if (needed <= 0)
+                {
+                    break;
+                }
+                result["cleanupCandidates"].push_back(entry.name);
+                needed -= entry.size;
+            }
+        }
+    }
+    return result;
+}
+
+void CDataBroadcastingWV2::ShowInfoList(
+    const std::string& title, const nlohmann::json& lines, int timeoutMs)
+{
+    if (!this->webView)
+    {
+        return;
+    }
+    nlohmann::json msg = {
+        { "type", "infoList" },
+        { "title", title },
+        { "lines", lines },
+        { "timeoutMs", timeoutMs },
+    };
+    auto wjson = utf8StrToWString(msg.dump().c_str());
+    this->webView->PostWebMessageAsJson(wjson.c_str());
+}
+
+void CDataBroadcastingWV2::ShowRecommendations()
+{
+    nlohmann::json lines = nlohmann::json::array();
+    for (auto&& item : this->RecommendationsJson(10))
+    {
+        std::string line = item.value("timeRange", std::string()) + " "
+            + item.value("title", std::string());
+        if (item.contains("reasons") && !item["reasons"].empty())
+        {
+            line += " (" + item["reasons"][0].get<std::string>() + ")";
+        }
+        lines.push_back(line);
+    }
+    if (lines.empty())
+    {
+        lines.push_back("おすすめはまだありません (視聴履歴・予約がたまると出ます)");
+    }
+    this->ShowInfoList("おすすめ番組", lines, 15000);
+}
+
+void CDataBroadcastingWV2::ShowViewingHistoryList()
+{
+    this->LoadViewingHistory();
+    nlohmann::json history;
+    {
+        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+        history = this->viewingHistory;
+    }
+    nlohmann::json lines = nlohmann::json::array();
+    for (auto&& entry : history)
+    {
+        if (lines.size() >= 15)
+        {
+            break;
+        }
+        lines.push_back(entry.value("serviceName", std::string())
+            + " (" + std::to_string(entry.value("watchCount", 0)) + "回)");
+    }
+    if (lines.empty())
+    {
+        lines.push_back("視聴履歴はまだありません");
+    }
+    this->ShowInfoList("視聴履歴", lines, 15000);
+}
+
+void CDataBroadcastingWV2::ShowReservationList()
+{
+    nlohmann::json lines = nlohmann::json::array();
+    for (auto&& item : this->ReservationsJson())
+    {
+        if (lines.size() >= 15)
+        {
+            break;
+        }
+        std::string line = item.value("kind", std::string()) == "record" ? "[録画] " : "[視聴] ";
+        line += item.value("timeRange", std::string());
+        if (!item.value("title", std::string()).empty())
+        {
+            line += " " + item.value("title", std::string());
+        }
+        if (item.value("series", false))
+        {
+            line += " (シリーズ)";
+        }
+        lines.push_back(line);
+    }
+    if (lines.empty())
+    {
+        lines.push_back("予約はありません");
+    }
+    this->ShowInfoList("予約一覧", lines, 15000);
+}
+
+void CDataBroadcastingWV2::ShowRecordingList()
+{
+    auto data = this->RecordingsJson();
+    nlohmann::json lines = nlohmann::json::array();
+    if (data.contains("note"))
+    {
+        lines.push_back(data.value("note", std::string()));
+    }
+    for (auto&& item : data["recordings"])
+    {
+        if (lines.size() >= 15)
+        {
+            break;
+        }
+        char sizeBuf[32];
+        snprintf(sizeBuf, sizeof(sizeBuf), "%.1fGB",
+            item.value("sizeBytes", 0LL) / 1073741824.0);
+        lines.push_back(item.value("fileName", std::string()) + " (" + sizeBuf + ")");
+    }
+    if (!data["cleanupCandidates"].empty())
+    {
+        lines.push_back("残量低下: 古い録画 "
+            + std::to_string(data["cleanupCandidates"].size()) + "件が削除候補です");
+    }
+    if (lines.empty())
+    {
+        lines.push_back("録画ファイルはありません");
+    }
+    this->ShowInfoList("録画一覧", lines, 15000);
 }
 
 bool CDataBroadcastingWV2::OnProgramGuideCommand(
@@ -3330,6 +3954,28 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
             { "scope", "currentService" },
             { "results", this->SearchEpgCache(queryParam("q"), genre, 50) },
         });
+    }
+    else if (method == "GET" && path == "/companion/recommendations")
+    {
+        sendJson({
+            { "type", "recommendations" },
+            { "scope", "currentService" },
+            { "results", this->RecommendationsJson(20) },
+        });
+    }
+    else if (method == "GET" && path == "/companion/reservations")
+    {
+        sendJson({ { "type", "reservations" }, { "reservations", this->ReservationsJson() } });
+    }
+    else if (method == "GET" && path == "/companion/recordings")
+    {
+        auto data = this->RecordingsJson();
+        data["type"] = "recordings";
+        sendJson(data);
+    }
+    else if (method == "GET" && path == "/companion/favorites")
+    {
+        sendJson({ { "type", "favorites" }, { "favorites", this->FavoritesJson() } });
     }
     else if (method == "GET" && path == "/companion/description.xml")
     {
