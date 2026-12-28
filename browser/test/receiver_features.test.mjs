@@ -47,6 +47,9 @@ import {
     followReservationChanges,
     resolveCaptionSettings,
     selectCaptionCues,
+    DrcsGlyphCache,
+    convertAribGaiji,
+    thumbnailCandidateNames,
 } from "../src/receiver_features.ts";
 
 const defaults = { originalNetworkId: 0x7fe0, transportStreamId: 0x7fe0, serviceId: 0x0400, eventId: null, seriesId: null };
@@ -477,4 +480,48 @@ test("ttml cues carry xml:lang and selection prefers the requested language", ()
     const noLang = parseTtml('<tt><body><p begin="0s">x</p></body></tt>');
     assert.equal(noLang[0].lang, null);
     assert.equal(selectCaptionCues(noLang, "ja").length, 1);
+});
+
+test("drcs glyph cache is LRU bounded and round-trips through storage", () => {
+    const cache = new DrcsGlyphCache(2);
+    cache.set({ code: 0x21, width: 36, height: 36 }, "data:a", 1);
+    cache.set({ code: 0x22, width: 36, height: 36 }, "data:b", 2);
+    assert.equal(cache.get({ code: 0x21, width: 36, height: 36 }), "data:a");
+    cache.set({ code: 0x23, width: 36, height: 36 }, "data:c", 3);
+    // 直近参照した0x21は残り、最も古い0x22が落ちる
+    assert.equal(cache.size, 2);
+    assert.equal(cache.has({ code: 0x22, width: 36, height: 36 }), false);
+    assert.equal(cache.get({ code: 0x23, width: 36, height: 36 }), "data:c");
+    const restored = DrcsGlyphCache.deserialize(cache.serialize(), 2);
+    assert.equal(restored.get({ code: 0x21, width: 36, height: 36 }), "data:a");
+    assert.equal(DrcsGlyphCache.deserialize("not json").size, 0);
+    const store = new Map();
+    const storage = {
+        getItem: (k) => store.get(k) ?? null,
+        setItem: (k, v) => store.set(k, v),
+    };
+    assert.equal(cache.saveToStorage(storage), true);
+    assert.equal(DrcsGlyphCache.loadFromStorage(storage).size, 2);
+    assert.equal(DrcsGlyphCache.loadFromStorage(null).size, 0);
+});
+
+test("arib gaiji conversion covers known private-use symbols and weather brackets", () => {
+    assert.equal(convertAribGaiji("\uE0FE\uE195"), "[字][終]");
+    assert.equal(convertAribGaiji("\uE19B"), "㊙");
+    assert.equal(convertAribGaiji("[晴]のち[曇]、[雨]"), "☀のち☁、☂");
+    assert.equal(convertAribGaiji("［雪］"), "☃");
+    // 対応が分からないものはそのまま残す
+    assert.equal(convertAribGaiji("\uE000[字][未知]"), "\uE000[字][未知]");
+    assert.equal(convertAribGaiji("通常の文"), "通常の文");
+});
+
+test("thumbnail candidate names cover sidecar conventions", () => {
+    assert.deepEqual(thumbnailCandidateNames("rec.ts"), [
+        "rec.jpg", "rec.png", "rec.webp",
+        "rec.thumb.jpg", "rec.thumb.png", "rec.thumb.webp",
+        "rec.ts.jpg", "rec.ts.png", "rec.ts.webp",
+    ]);
+    assert.equal(thumbnailCandidateNames("D:\\rec\\番組.m2ts")[0], "D:\\rec\\番組.jpg");
+    assert.equal(thumbnailCandidateNames("/rec/a.b.ts")[0], "/rec/a.b.jpg");
+    assert.deepEqual(thumbnailCandidateNames(""), []);
 });

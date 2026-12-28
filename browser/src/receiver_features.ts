@@ -1407,3 +1407,248 @@ export function selectCaptionCues<T extends { lang?: string | null }>(cues: T[],
     const matched = cues.filter((cue) => normalizeCaptionLanguage(cue.lang ?? undefined) === wanted);
     return matched.length > 0 ? matched : [...cues];
 }
+
+// ---------------------------------------------------------------
+// DRCSグリフのキャッシュ基盤。
+// 注意: 現時点では実グリフの供給元 (DRCSパターンを受け取って描画する
+// 経路) が未接続のため、ここではキャッシュと保存・復元だけを用意する。
+// 供給元が繋がったら set() で data URL 等を入れて使う想定。
+// ---------------------------------------------------------------
+export type DrcsGlyphKeyParts = {
+    code: number | string,
+    width?: number,
+    height?: number,
+    foreground?: string,
+    background?: string,
+};
+
+export type DrcsGlyphEntry = {
+    key: string,
+    data: string,
+    updatedMs: number,
+};
+
+export interface GlyphStorage {
+    getItem(key: string): string | null;
+    setItem(key: string, value: string): void;
+    removeItem?(key: string): void;
+}
+
+export const DRCS_GLYPH_CACHE_STORAGE_KEY = "drcs-glyph-cache-v1";
+export const DRCS_GLYPH_CACHE_DEFAULT_LIMIT = 256;
+
+export class DrcsGlyphCache {
+    private readonly entries = new Map<string, DrcsGlyphEntry>();
+    readonly limit: number;
+
+    constructor(limit: number = DRCS_GLYPH_CACHE_DEFAULT_LIMIT) {
+        this.limit = Math.max(1, Math.min(4096, Math.floor(limit) || DRCS_GLYPH_CACHE_DEFAULT_LIMIT));
+    }
+
+    static keyFor(parts: DrcsGlyphKeyParts): string {
+        return [
+            String(parts.code),
+            parts.width ?? "",
+            parts.height ?? "",
+            parts.foreground ?? "",
+            parts.background ?? "",
+        ].join(":");
+    }
+
+    get size(): number {
+        return this.entries.size;
+    }
+
+    get(parts: DrcsGlyphKeyParts | string): string | null {
+        const key = typeof parts === "string" ? parts : DrcsGlyphCache.keyFor(parts);
+        const entry = this.entries.get(key);
+        if (entry == null) {
+            return null;
+        }
+        // LRU: 参照したものを末尾へ移す
+        this.entries.delete(key);
+        this.entries.set(key, entry);
+        return entry.data;
+    }
+
+    has(parts: DrcsGlyphKeyParts | string): boolean {
+        const key = typeof parts === "string" ? parts : DrcsGlyphCache.keyFor(parts);
+        return this.entries.has(key);
+    }
+
+    set(parts: DrcsGlyphKeyParts | string, data: string, nowMs: number = Date.now()): void {
+        if (typeof data !== "string" || data === "") {
+            return;
+        }
+        const key = typeof parts === "string" ? parts : DrcsGlyphCache.keyFor(parts);
+        this.entries.delete(key);
+        this.entries.set(key, { key, data, updatedMs: nowMs });
+        while (this.entries.size > this.limit) {
+            const oldest = this.entries.keys().next().value;
+            if (oldest == null) {
+                break;
+            }
+            this.entries.delete(oldest);
+        }
+    }
+
+    delete(parts: DrcsGlyphKeyParts | string): boolean {
+        const key = typeof parts === "string" ? parts : DrcsGlyphCache.keyFor(parts);
+        return this.entries.delete(key);
+    }
+
+    clear(): void {
+        this.entries.clear();
+    }
+
+    serialize(): string {
+        return JSON.stringify({ version: 1, entries: [...this.entries.values()] });
+    }
+
+    static deserialize(json: unknown, limit: number = DRCS_GLYPH_CACHE_DEFAULT_LIMIT): DrcsGlyphCache {
+        const cache = new DrcsGlyphCache(limit);
+        if (typeof json !== "string" || json === "") {
+            return cache;
+        }
+        try {
+            const parsed = JSON.parse(json);
+            const list = Array.isArray(parsed?.entries) ? parsed.entries : [];
+            for (const item of list) {
+                if (item != null && typeof item.key === "string" && typeof item.data === "string") {
+                    cache.set(item.key, item.data,
+                        typeof item.updatedMs === "number" ? item.updatedMs : 0);
+                }
+            }
+        } catch {
+            return new DrcsGlyphCache(limit);
+        }
+        return cache;
+    }
+
+    saveToStorage(storage?: GlyphStorage | null, key: string = DRCS_GLYPH_CACHE_STORAGE_KEY): boolean {
+        const target = storage ?? defaultGlyphStorage();
+        if (target == null) {
+            return false;
+        }
+        try {
+            target.setItem(key, this.serialize());
+            return true;
+        } catch {
+            // 容量超過等では保存を諦める (表示自体は継続できる)
+            return false;
+        }
+    }
+
+    static loadFromStorage(
+        storage?: GlyphStorage | null,
+        key: string = DRCS_GLYPH_CACHE_STORAGE_KEY,
+        limit: number = DRCS_GLYPH_CACHE_DEFAULT_LIMIT,
+    ): DrcsGlyphCache {
+        const target = storage ?? defaultGlyphStorage();
+        if (target == null) {
+            return new DrcsGlyphCache(limit);
+        }
+        try {
+            return DrcsGlyphCache.deserialize(target.getItem(key), limit);
+        } catch {
+            return new DrcsGlyphCache(limit);
+        }
+    }
+}
+
+function defaultGlyphStorage(): GlyphStorage | null {
+    try {
+        const storage = (globalThis as any).localStorage;
+        return storage != null && typeof storage.getItem === "function" ? storage : null;
+    } catch {
+        return null;
+    }
+}
+
+// ---------------------------------------------------------------
+// ARIB外字のうち、確実に対応が分かるものだけを読みやすい文字へ変換する。
+// 私用領域の割り当ては番組記号の範囲に限り、根拠の曖昧なものは入れない。
+// 変換できない文字はそのまま残す。
+// ---------------------------------------------------------------
+const aribGaijiPrivateUse: Record<number, string> = {
+    0xe085: "\u{FA11}", // 追加漢字の異体字
+    0xe0fd: "[手]",
+    0xe0fe: "[字]",
+    0xe0ff: "[双]",
+    0xe180: "[デ]",
+    0xe182: "[二]",
+    0xe183: "[多]",
+    0xe184: "[解]",
+    0xe185: "[SS]",
+    0xe18c: "[映]",
+    0xe192: "[再]",
+    0xe193: "[新]",
+    0xe194: "[初]",
+    0xe195: "[終]",
+    0xe196: "[生]",
+    0xe198: "[声]",
+    0xe19b: "㊙",
+    0xe19c: "ほか",
+};
+
+const aribGaijiBracket: Record<string, string> = {
+    "晴": "☀",
+    "晴れ": "☀",
+    "曇": "☁",
+    "曇り": "☁",
+    "雨": "☂",
+    "雪": "☃",
+    "積雪": "⛄",
+    "大雪": "⛇",
+    "雷": "⚡",
+    "雷雨": "⛈",
+    "にわか雨": "☔",
+    "曇時々晴": "⛅",
+    "曇のち晴": "⛅",
+};
+
+export function convertAribGaiji(text: string): string {
+    if (typeof text !== "string" || text === "") {
+        return text;
+    }
+    let result = "";
+    for (const char of text) {
+        const code = char.codePointAt(0) ?? 0;
+        result += aribGaijiPrivateUse[code] ?? char;
+    }
+    result = result.replace(/[\[［]([^\]］]{1,8})[\]］]/g, (whole, inner: string) =>
+        aribGaijiBracket[inner] ?? whole);
+    return result;
+}
+
+// ---------------------------------------------------------------
+// 録画ファイルに対するサムネイル候補ファイル名。
+// 同名の画像、.thumb付き、元ファイル名+画像拡張子の順に返す。
+// 実際の存在確認は呼び出し側が行う。
+// ---------------------------------------------------------------
+export function thumbnailCandidateNames(fileName: string): string[] {
+    if (typeof fileName !== "string" || fileName.trim() === "") {
+        return [];
+    }
+    const text = fileName.trim();
+    const slash = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"));
+    const dir = slash >= 0 ? text.slice(0, slash + 1) : "";
+    const name = slash >= 0 ? text.slice(slash + 1) : text;
+    if (name === "") {
+        return [];
+    }
+    const dot = name.lastIndexOf(".");
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const candidates = [
+        `${base}.jpg`,
+        `${base}.png`,
+        `${base}.webp`,
+        `${base}.thumb.jpg`,
+        `${base}.thumb.png`,
+        `${base}.thumb.webp`,
+        `${name}.jpg`,
+        `${name}.png`,
+        `${name}.webp`,
+    ];
+    return [...new Set(candidates)].map((candidate) => dir + candidate);
+}
