@@ -1,22 +1,123 @@
 #pragma once
 #include <winhttp.h>
+#include <atomic>
+#include <cwchar>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+// Shared ini-value normalization helpers.
+// Kept in this header because it is included before the main plugin source,
+// so both the main source and Html5Engine.inl can use the same rules.
+namespace BroadcastSettings
+{
+    // Trim leading/trailing ASCII whitespace (space, tab, CR, LF).
+    inline std::wstring TrimBroadcastSetting(std::wstring value)
+    {
+        auto first = value.find_first_not_of(L" \t\r\n");
+        if (first == std::wstring::npos)
+        {
+            return {};
+        }
+        auto last = value.find_last_not_of(L" \t\r\n");
+        return value.substr(first, last - first + 1);
+    }
+
+    // Trim, then lower-case ASCII letters. Used for keyword-style settings
+    // so that e.g. " Shared ", "SHARED" and "shared" compare equal.
+    inline std::wstring NormalizeBroadcastSetting(std::wstring value)
+    {
+        value = TrimBroadcastSetting(std::move(value));
+        for (auto&& c : value)
+        {
+            if (c >= L'A' && c <= L'Z')
+            {
+                c = (wchar_t)(c - L'A' + L'a');
+            }
+        }
+        return value;
+    }
+
+    // FontAssignmentMode: only "shared" (trimmed, case-insensitive) selects
+    // the shared mode; everything else is "split". This matches the
+    // trim + lower-case rule used on the TypeScript side.
+    inline bool IsSharedFontAssignmentMode(const std::wstring& value)
+    {
+        return NormalizeBroadcastSetting(value) == L"shared";
+    }
+
+    // Boolean ini values: 1/true/yes/on and 0/false/no/off (trimmed,
+    // case-insensitive). Other integer values follow the old
+    // GetPrivateProfileInt behaviour (non-zero is true).
+    // Empty or unrecognized values return the default.
+    inline bool ParseBroadcastBool(const std::wstring& value, bool defaultValue)
+    {
+        auto normalized = NormalizeBroadcastSetting(value);
+        if (normalized.empty())
+        {
+            return defaultValue;
+        }
+        if (normalized == L"1" || normalized == L"true" || normalized == L"yes" || normalized == L"on")
+        {
+            return true;
+        }
+        if (normalized == L"0" || normalized == L"false" || normalized == L"no" || normalized == L"off")
+        {
+            return false;
+        }
+        wchar_t* end = nullptr;
+        long parsed = wcstol(normalized.c_str(), &end, 0);
+        if (end != normalized.c_str() && end != nullptr && *end == L'\0')
+        {
+            return parsed != 0;
+        }
+        return defaultValue;
+    }
+}
 
 class ProxySession
 {
-    HINTERNET session;
+    HINTERNET session = nullptr;
+    // Certificate verification is on by default. It is only disabled when
+    // the user explicitly opts in (ProxyIgnoreCertificateErrors ini key,
+    // applied from Html5Engine.inl via SetIgnoreCertificateErrors).
+    std::atomic<bool> ignoreCertificateErrors{ false };
+    mutable std::mutex broadcastHeadersMutex;
+    // Default User-Agent / Accept for broadcast IP requests made through
+    // the proxy (BML bidirectional communication and XML-AIT retrieval).
+    // An empty value means "use the built-in generic default" in proxy.cpp.
+    std::wstring bmlUserAgent;
+    std::wstring aitUserAgent;
+    std::wstring bmlAccept;
+    std::wstring aitAccept;
 public:
     HINTERNET GetSession();
     ProxySession();
     ~ProxySession();
     ProxySession(const ProxySession&) = delete;
     ProxySession& operator=(const ProxySession&) = delete;
+
+    void SetIgnoreCertificateErrors(bool ignore);
+    bool GetIgnoreCertificateErrors() const;
+
+    // Set the broadcast default headers. Values are trimmed and stripped
+    // of CR/LF. Passing an empty string restores the built-in default.
+    void SetBroadcastHeaders(std::wstring bmlUserAgent, std::wstring aitUserAgent, std::wstring bmlAccept, std::wstring aitAccept);
+    // Pick the User-Agent / Accept pair for a request URL: XML-AIT
+    // retrieval URLs get the AIT pair, everything else the BML pair.
+    // The returned values are never empty.
+    std::pair<std::wstring, std::wstring> GetBroadcastHeadersForUrl(const std::wstring& url) const;
 };
 
 class ProxyRequest
 {
     HINTERNET connect = nullptr;
     HINTERNET request = nullptr;
-    // ストリーミングさせるのは面倒かつ必要がないので一旦全て読み込んでから返す
+    bool completed = false;
+    // The whole response is buffered before the callback is invoked;
+    // streaming is not needed here.
     std::vector<BYTE> data;
     std::function<void()> errorCallback;
     std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback;
@@ -34,8 +135,9 @@ class ProxyRequest
     void AsyncCallback(HINTERNET hInternet, DWORD dwInternetStatus, LPVOID lpvStatusInformation, DWORD dwStatusInformationLength);
     void Close();
 public:
-    // 非同期HTTPリクエストを行う
-    // 完了すると別スレッドでcallbackが呼ばれる
+    // Asynchronous HTTP request. On completion the callback is invoked
+    // on another thread. If the caller did not supply User-Agent / Accept
+    // headers, broadcast defaults (see ProxySession) are added.
     static bool RequestAsync
     (
         ProxySession& session,

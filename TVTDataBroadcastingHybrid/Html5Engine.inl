@@ -11,8 +11,337 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <functional>
 
 static const wchar_t* HTML5_RPC_URL = L"https://tvtdatabroadcastinghybrid-api.invalid/html5rpc";
+
+// ---------------------------------------------------------------
+// 設定値の正規化ヘルパー
+// ini値・起動パラメータの表記ゆれ (前後空白・大文字小文字等) を
+// TS側の正規化 (trim + 小文字化) と同じ規則で吸収する
+// ---------------------------------------------------------------
+
+static std::wstring TrimWideSetting(std::wstring value)
+{
+    return BroadcastSettings::TrimBroadcastSetting(std::move(value));
+}
+
+// profile ("hybridcast" / "bs4k") の正規化
+static std::string NormalizeProfile(const std::string& profile)
+{
+    auto first = profile.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+    {
+        return "hybridcast";
+    }
+    auto last = profile.find_last_not_of(" \t\r\n");
+    auto result = profile.substr(first, last - first + 1);
+    std::transform(result.begin(), result.end(), result.begin(),
+        [](unsigned char c) { return (char)std::tolower(c); });
+    return result.empty() ? std::string("hybridcast") : result;
+}
+
+static std::wstring UpperAsciiWide(std::wstring value)
+{
+    for (auto&& c : value)
+    {
+        if (c >= L'a' && c <= L'z')
+        {
+            c = (wchar_t)(c - L'a' + L'A');
+        }
+    }
+    return value;
+}
+
+static std::wstring SanitizeUserAgentPart(std::wstring value)
+{
+    value = TrimWideSetting(std::move(value));
+    for (auto&& c : value)
+    {
+        if (c == L'(' || c == L')' || c == L';' || c == L'\r' || c == L'\n')
+        {
+            c = L'_';
+        }
+    }
+    if (value.size() > 64)
+    {
+        value.resize(64);
+    }
+    return value;
+}
+
+// makeridは6桁16進表記に整える (例: "00" -> "000000", "0x1a" -> "00001a")
+// 16進でない値が明示された場合はそのまま (UA用に無害化して) 使う
+static std::wstring NormalizeMakerId(std::wstring value)
+{
+    value = TrimWideSetting(std::move(value));
+    if (value.size() > 2 && value[0] == L'0' && (value[1] == L'x' || value[1] == L'X'))
+    {
+        value = value.substr(2);
+    }
+    bool hex = !value.empty() && std::all_of(value.begin(), value.end(), [](wchar_t c) {
+        return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+    });
+    if (!hex)
+    {
+        auto sanitized = SanitizeUserAgentPart(value);
+        return sanitized.empty() ? std::wstring(L"000000") : sanitized;
+    }
+    for (auto&& c : value)
+    {
+        if (c >= L'A' && c <= L'F')
+        {
+            c = (wchar_t)(c - L'A' + L'a');
+        }
+    }
+    if (value.size() < 6)
+    {
+        value = std::wstring(6 - value.size(), L'0') + value;
+    }
+    return value;
+}
+
+// 版数等の部品。空なら既定値を使う
+static std::wstring NormalizeVersionPart(const std::wstring& value, const wchar_t* fallback)
+{
+    auto result = SanitizeUserAgentPart(value);
+    return result.empty() ? std::wstring(fallback) : result;
+}
+
+// User-Agent全体の上書き値。CR/LFはヘッダ注入になるため空白に寄せる
+static std::wstring NormalizeUserAgentOverride(std::wstring value)
+{
+    for (auto&& c : value)
+    {
+        if (c == L'\r' || c == L'\n')
+        {
+            c = L' ';
+        }
+    }
+    value = TrimWideSetting(std::move(value));
+    if (value.size() > 1024)
+    {
+        value.resize(1024);
+        value = TrimWideSetting(std::move(value));
+    }
+    return value;
+}
+
+// DeviceIdentifierの値 (ID文字列) の正規化
+// 16進表記 (0x付き含む) と先行ゼロを保持する。数値化して桁を落とさない。
+// 種別5 (カードID) は6バイト=16進12桁表記に揃える
+static std::string NormalizeDeviceIdentifierValue(std::wstring value, int type)
+{
+    value = TrimWideSetting(std::move(value));
+    value.erase(std::remove_if(value.begin(), value.end(),
+        [](wchar_t c) { return c == L' ' || c == L'\t'; }), value.end());
+    bool hexPrefix = value.size() > 2 && value[0] == L'0' && (value[1] == L'x' || value[1] == L'X');
+    if (hexPrefix)
+    {
+        value = value.substr(2);
+    }
+    bool allHex = !value.empty() && std::all_of(value.begin(), value.end(), [](wchar_t c) {
+        return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+    });
+    bool hasHexLetter = std::any_of(value.begin(), value.end(), [](wchar_t c) {
+        return (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+    });
+    if (allHex && (hexPrefix || hasHexLetter || type == 5))
+    {
+        for (auto&& c : value)
+        {
+            if (c >= L'A' && c <= L'F')
+            {
+                c = (wchar_t)(c - L'A' + L'a');
+            }
+        }
+    }
+    if (type == 5 && allHex && value.size() < 12)
+    {
+        value = std::wstring(12 - value.size(), L'0') + value;
+    }
+    return wstrToUTF8String(value.c_str());
+}
+
+// DeviceIdentifier ini: "5:000000000001,0x10:0x00ab" のような
+// 種別:ID のカンマ区切り。種別は10進・16進 (0x) どちらでもよい。
+// 戻り値のキーは10進表記に正規化する (runtimeの String(type) 引きに合わせる)
+static std::map<std::string, std::string> ParseDeviceIdentifierList(const std::wstring& s)
+{
+    std::map<std::string, std::string> result;
+    std::wstringstream ss(s);
+    std::wstring item;
+    while (std::getline(ss, item, L','))
+    {
+        item = TrimWideSetting(item);
+        auto pos = item.find(L':');
+        if (pos == std::wstring::npos)
+        {
+            pos = item.find(L'=');
+        }
+        if (pos == std::wstring::npos)
+        {
+            continue;
+        }
+        auto keyText = TrimWideSetting(item.substr(0, pos));
+        auto valueText = TrimWideSetting(item.substr(pos + 1));
+        if (keyText.empty() || valueText.empty())
+        {
+            continue;
+        }
+        try
+        {
+            size_t parsed = 0;
+            auto type = std::stoll(keyText, &parsed, 0);
+            if (parsed != keyText.size() || type < 0 || type > 0xffff)
+            {
+                continue;
+            }
+            auto value = NormalizeDeviceIdentifierValue(valueText, (int)type);
+            if (!value.empty())
+            {
+                result[std::to_string(type)] = value;
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+    return result;
+}
+
+// iniのDeviceIdentifierに実カードのIDを重ねる。
+// 実カード (種別5) が読めている場合はiniより実カードを優先し、
+// iniはカードが無い場合のフォールバックとして使う
+static nlohmann::json BuildDeviceIdentifiersJson(const std::wstring& iniValue, const std::string& cardId)
+{
+    nlohmann::json result = nlohmann::json::object();
+    for (auto&& [k, v] : ParseDeviceIdentifierList(iniValue))
+    {
+        result[k] = v;
+    }
+    auto normalizedCardId = NormalizeDeviceIdentifierValue(utf8StrToWString(cardId.c_str()), 5);
+    if (!normalizedCardId.empty())
+    {
+        result["5"] = normalizedCardId;
+    }
+    return result;
+}
+
+// ブラウザ既定のUser-Agent (放送サービス情報を付ける前の素の値)。
+// 一度カスタムUAを設定するとget_UserAgentでは素の値が取れなくなるため保持する
+static std::wstring& Html5BaseUserAgentStorage()
+{
+    static std::wstring value;
+    return value;
+}
+
+static bool ContainsOurUserAgentMarker(const std::wstring& userAgent)
+{
+    return userAgent.find(L"Hybridcast/") != std::wstring::npos
+        || userAgent.find(L"A-PAB/") != std::wstring::npos
+        || userAgent.find(L"DataBroadcastBrowser/") != std::wstring::npos
+        || userAgent.find(L"TVTDataBroadcastingHybrid/") != std::wstring::npos;
+}
+
+// 素のUser-Agentを取得して保持する。BML側WebViewのUAは書き換えていないため
+// そちらから取るのが確実。取れない場合は保持済みの値を返す
+static std::wstring CaptureBaseUserAgent(ICoreWebView2* webView)
+{
+    if (webView)
+    {
+        wil::com_ptr<ICoreWebView2Settings> settings;
+        if (SUCCEEDED(webView->get_Settings(settings.put())) && settings)
+        {
+            if (auto settings2 = settings.try_query<ICoreWebView2Settings2>())
+            {
+                wil::unique_cotaskmem_string ua;
+                if (SUCCEEDED(settings2->get_UserAgent(ua.put())) && ua.get() && ua.get()[0])
+                {
+                    std::wstring current(ua.get());
+                    if (!ContainsOurUserAgentMarker(current))
+                    {
+                        Html5BaseUserAgentStorage() = current;
+                    }
+                }
+            }
+        }
+    }
+    return Html5BaseUserAgentStorage();
+}
+
+static bool ApplyWebViewUserAgent(ICoreWebView2* webView, const std::wstring& userAgent)
+{
+    if (!webView || userAgent.empty())
+    {
+        return false;
+    }
+    wil::com_ptr<ICoreWebView2Settings> settings;
+    if (FAILED(webView->get_Settings(settings.put())) || !settings)
+    {
+        return false;
+    }
+    auto settings2 = settings.try_query<ICoreWebView2Settings2>();
+    if (!settings2)
+    {
+        return false;
+    }
+    // put_UserAgentは次回ナビゲーションから有効になるため、
+    // 起動・切替のたびにNavigate前に呼び直す
+    return SUCCEEDED(settings2->put_UserAgent(userAgent.c_str()));
+}
+
+using GetIniStringFunc = std::function<std::wstring(const wchar_t*, const wchar_t*)>;
+using BuildUserAgentFunc = std::function<std::wstring(const std::string&, const std::wstring&)>;
+
+// 用途 (profile) ごとのUser-Agentを解決する。
+// iniで全体上書き (Html5UserAgent / Html5UserAgentBS4K) があればそれを優先する
+static std::wstring ResolveHtml5UserAgent(const std::string& profile, const std::wstring& baseUserAgent,
+    const GetIniStringFunc& getIni, const BuildUserAgentFunc& buildUserAgent)
+{
+    auto normalizedProfile = NormalizeProfile(profile);
+    auto overrideUserAgent = NormalizeUserAgentOverride(normalizedProfile == "bs4k"
+        ? getIni(L"Html5UserAgentBS4K", L"")
+        : getIni(L"Html5UserAgent", L""));
+    if (!overrideUserAgent.empty())
+    {
+        return overrideUserAgent;
+    }
+    return buildUserAgent(normalizedProfile, baseUserAgent);
+}
+
+// iniの設定をproxy側へ反映する。
+// 証明書検証の無効化はProxyIgnoreCertificateErrors=1の明示許可時のみ。
+// BML双方向通信・XML-AITプル取得のUA/Acceptもここで渡す
+static void SyncProxySettingsFromIni(ProxySession* session, const std::wstring& baseUserAgent,
+    const GetIniStringFunc& getIni, const BuildUserAgentFunc& buildUserAgent)
+{
+    if (!session)
+    {
+        return;
+    }
+    session->SetIgnoreCertificateErrors(
+        BroadcastSettings::ParseBroadcastBool(getIni(L"ProxyIgnoreCertificateErrors", L"0"), false));
+    auto aitUserAgent = NormalizeUserAgentOverride(getIni(L"AitUserAgent", L""));
+    if (aitUserAgent.empty())
+    {
+        aitUserAgent = NormalizeUserAgentOverride(getIni(L"Html5UserAgent", L""));
+    }
+    if (aitUserAgent.empty())
+    {
+        aitUserAgent = buildUserAgent("hybridcast", baseUserAgent);
+    }
+    auto bmlUserAgent = NormalizeUserAgentOverride(getIni(L"BmlUserAgent", L""));
+    if (bmlUserAgent.empty())
+    {
+        bmlUserAgent = buildUserAgent("bml", baseUserAgent);
+    }
+    session->SetBroadcastHeaders(
+        bmlUserAgent,
+        aitUserAgent,
+        getIni(L"BmlAccept", L""),
+        getIni(L"AitAccept", L""));
+}
 
 static std::map<std::string, int> ParseNameValueList(const std::wstring& s)
 {
@@ -31,13 +360,20 @@ static std::map<std::string, int> ParseNameValueList(const std::wstring& s)
         {
             continue;
         }
-        auto name = item.substr(0, pos);
-        auto value = item.substr(pos + 1);
-        name.erase(0, name.find_first_not_of(L" \t"));
-        name.erase(name.find_last_not_of(L" \t") + 1);
+        auto name = TrimWideSetting(item.substr(0, pos));
+        auto value = TrimWideSetting(item.substr(pos + 1));
+        if (name.empty() || value.empty())
+        {
+            continue;
+        }
         try
         {
-            result[wstrToUTF8String(name.c_str())] = std::stoi(value, nullptr, 0);
+            size_t parsed = 0;
+            auto number = std::stoi(value, &parsed, 0);
+            if (parsed == value.size())
+            {
+                result[wstrToUTF8String(name.c_str())] = number;
+            }
         }
         catch (...)
         {
@@ -48,7 +384,7 @@ static std::map<std::string, int> ParseNameValueList(const std::wstring& s)
 
 void CDataBroadcastingWV2::InitHtml5()
 {
-    this->html5Enabled = this->GetIniItem(L"EnableHybridcast", 1) != 0;
+    this->html5Enabled = BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"EnableHybridcast", L"1"), true);
 }
 
 void CDataBroadcastingWV2::SendHtml5Config()
@@ -71,15 +407,26 @@ void CDataBroadcastingWV2::SendHtml5Config()
             {
                 continue;
             }
-            auto name = wstrToUTF8String(item.substr(0, pos).c_str());
+            auto name = wstrToUTF8String(TrimWideSetting(item.substr(0, pos)).c_str());
+            if (name.empty())
+            {
+                continue;
+            }
             nlohmann::json values = nlohmann::json::array();
             std::wstringstream vs(item.substr(pos + 1));
             std::wstring v;
             while (std::getline(vs, v, L','))
             {
-                values.push_back(wstrToUTF8String(v.c_str()));
+                v = TrimWideSetting(v);
+                if (!v.empty())
+                {
+                    values.push_back(wstrToUTF8String(v.c_str()));
+                }
             }
-            residentAppVersion[name] = values;
+            if (!values.empty())
+            {
+                residentAppVersion[name] = values;
+            }
         }
     }
     this->LoadReservations();
@@ -88,14 +435,29 @@ void CDataBroadcastingWV2::SendHtml5Config()
         std::lock_guard<std::mutex> lock(this->reservationsMutex);
         reservations = this->reservations;
     }
+    // proxy側の設定 (証明書検証の明示許可・BML/AIT用UAとAccept) をiniから反映する。
+    // BML双方向通信とXML-AITプル取得はこの設定で送られる
+    SyncProxySettingsFromIni(this->proxySession.get(), CaptureBaseUserAgent(this->webView.get()),
+        [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
+        [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
+    // getIRDID / getDeviceIdentifier用のID一覧 (ini + 実カード。実カード優先)
+    this->StartReadCardIdAsync();
+    std::string cardId;
+    {
+        std::lock_guard<std::mutex> lock(this->cardIdMutex);
+        cardId = this->cardId;
+    }
     nlohmann::json msg{
         { "type", "html5Config" },
         { "enabled", this->html5Enabled && this->proxySession != nullptr },
-        { "autoStartBroadcastAIT", this->GetIniItem(L"AutoStartBroadcastAIT", 1) != 0 },
+        { "autoStartBroadcastAIT", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"AutoStartBroadcastAIT", L"1"), true) },
         { "residentAppVersion", residentAppVersion },
-        { "browserVersion", wstrToUTF8String(this->GetIniItem(L"Html5BrowserVersion", L"1.0").c_str()) },
-        { "eventMask", this->GetIniItem(L"Html5EventMask", 0xffff) },
+        { "browserVersion", wstrToUTF8String(NormalizeVersionPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"), L"1.0").c_str()) },
+        { "eventMask", this->GetHtml5EventMask() },
+        { "fontAssignmentMode", BroadcastSettings::IsSharedFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")) ? "shared" : "split" },
+        { "fontBaseUrl", "https://tvtdatabroadcastinghybrid.invalid/dist/" },
         { "reservations", reservations },
+        { "deviceIdentifiers", BuildDeviceIdentifiersJson(this->GetIniItem(L"DeviceIdentifier", L""), cardId) },
     };
     this->webView->PostWebMessageAsJson(utf8StrToWString(msg.dump().c_str()).c_str());
 }
@@ -153,7 +515,7 @@ void CDataBroadcastingWV2::TuneToService(int originalNetworkId, int transportStr
 std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
 {
     auto&& launch = this->html5Launch;
-    auto profile = launch.value("profile", std::string("hybridcast"));
+    auto profile = NormalizeProfile(launch.value("profile", std::string("hybridcast")));
     bool bs4k = profile == "bs4k";
 
     std::map<std::string, int> keyCodes{
@@ -170,7 +532,11 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
     };
     for (auto&& [k, v] : ParseNameValueList(this->GetIniItem(L"Html5KeyCodes", L"")))
     {
-        keyCodes[k] = v;
+        auto name = wstrToUTF8String(UpperAsciiWide(utf8StrToWString(k.c_str())).c_str());
+        if (this->ValidateHtml5KeyCodeOverride(name, v))
+        {
+            keyCodes[name] = v;
+        }
     }
     std::map<std::string, int> keySetValues{
         { "RED", 0x1 }, { "GREEN", 0x2 }, { "YELLOW", 0x4 }, { "BLUE", 0x8 },
@@ -178,18 +544,29 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
     };
     for (auto&& [k, v] : ParseNameValueList(this->GetIniItem(L"Html5KeySetValues", L"")))
     {
-        keySetValues[k] = v;
+        auto name = wstrToUTF8String(UpperAsciiWide(utf8StrToWString(k.c_str())).c_str());
+        if (keySetValues.count(name) && v >= 0 && v <= 0xffff)
+        {
+            keySetValues[name] = v;
+        }
     }
     nlohmann::json broadcastObjectTypes = nlohmann::json::array();
     {
+        // MIMEタイプは前後空白を除去し小文字化、重複は取り除く
         auto types = this->GetIniItem(L"BroadcastObjectTypes", L"video/x-arib2-broadcast,video/x-iptvf-broadcast,video/broadcast,video/x-arib-broadcast");
         std::wstringstream ss(types);
         std::wstring t;
         while (std::getline(ss, t, L','))
         {
-            if (!t.empty())
+            auto normalized = BroadcastSettings::NormalizeBroadcastSetting(t);
+            if (normalized.empty())
             {
-                broadcastObjectTypes.push_back(wstrToUTF8String(t.c_str()));
+                continue;
+            }
+            auto type = wstrToUTF8String(normalized.c_str());
+            if (std::find(broadcastObjectTypes.begin(), broadcastObjectTypes.end(), type) == broadcastObjectTypes.end())
+            {
+                broadcastObjectTypes.push_back(type);
             }
         }
     }
@@ -199,22 +576,19 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
         std::wstring key;
         while (std::getline(ss, key, L','))
         {
-            key.erase(0, key.find_first_not_of(L" \t"));
+            key = UpperAsciiWide(TrimWideSetting(key));
             if (!key.empty())
             {
-                key.erase(key.find_last_not_of(L" \t") + 1);
                 refusedKeys.push_back(wstrToUTF8String(key.c_str()));
             }
         }
     }
-    nlohmann::json deviceIdentifiers = nlohmann::json::object();
-    for (auto&& [k, v] : ParseNameValueList(this->GetIniItem(L"DeviceIdentifier", L"")))
-    {
-        deviceIdentifiers[k] = std::to_string(v);
-    }
-    // getDeviceIdentifier(5) = B-CASカードID (CA_system_id 0x0005)
-    // 挿入中の実カードから読み取った値を返す (STD-B62 3.3.11 / STD-0013 6.1.4.6)
+    // getDeviceIdentifier(5) = カードID (CA_system_id 0x0005)
+    // 挿入中の実カードから読み取った値をiniより優先して返す。
+    // iniのDeviceIdentifierはカードが無い場合のフォールバックで、
+    // 他の種別も含め16進表記・先行ゼロを保持する。
     // 読み取りは別スレッドで行う。ここではブロックせずキャッシュ済みの値を使う
+    nlohmann::json deviceIdentifiers;
     {
         this->StartReadCardIdAsync();
         std::string id;
@@ -222,10 +596,7 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
             std::lock_guard<std::mutex> lock(this->cardIdMutex);
             id = this->cardId;
         }
-        if (!id.empty() && !deviceIdentifiers.contains("5"))
-        {
-            deviceIdentifiers["5"] = id;
-        }
+        deviceIdentifiers = BuildDeviceIdentifiersJson(this->GetIniItem(L"DeviceIdentifier", L""), id);
     }
     nlohmann::json config{
         { "profile", profile },
@@ -247,19 +618,21 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
         { "keyCodes", keyCodes },
         { "keySetValues", keySetValues },
         { "systemInformation", {
-            { "makerid", wstrToUTF8String(this->GetIniItem(L"Html5MakerId", L"00").c_str()) },
+            { "makerid", wstrToUTF8String(NormalizeMakerId(this->GetIniItem(L"Html5MakerId", L"000000")).c_str()) },
             { "browsername", "TVTDataBroadcastingHybrid" },
-            { "browserversion", wstrToUTF8String(this->GetIniItem(L"Html5BrowserVersion", L"1.0").c_str()) },
-            { "modelname", wstrToUTF8String(this->GetIniItem(L"Html5ModelName", L"TVTest").c_str()) },
+            { "browserversion", wstrToUTF8String(NormalizeVersionPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"), L"1.0").c_str()) },
+            { "modelname", wstrToUTF8String(NormalizeVersionPart(this->GetIniItem(L"Html5ModelName", L"TVTest"), L"TVTest").c_str()) },
             { "baseurl", bs4k ? "https://arib4k.invalid/" : "" },
         } },
         { "deviceIdentifiers", deviceIdentifiers },
         { "defaultResolution", bs4k ? nlohmann::json{ { "width", 3840 }, { "height", 2160 } } : nlohmann::json{ { "width", 1920 }, { "height", 1080 } } },
         { "rpcUrl", wstrToUTF8String(HTML5_RPC_URL) },
-        { "browserVersion", wstrToUTF8String(this->GetIniItem(L"Html5BrowserVersion", L"1.0").c_str()) },
+        { "browserVersion", wstrToUTF8String(NormalizeVersionPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"), L"1.0").c_str()) },
         { "refusedKeys", refusedKeys },
-        { "eventMask", this->GetIniItem(L"Html5EventMask", 0xffff) },
-        { "debug", this->GetIniItem(L"Html5Debug", 0) != 0 },
+        { "eventMask", this->GetHtml5EventMask() },
+        { "fontAssignmentMode", BroadcastSettings::IsSharedFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")) ? "shared" : "split" },
+        { "fontBaseUrl", "https://tvtdatabroadcastinghybrid.invalid/dist/" },
+        { "debug", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"Html5Debug", L"0"), false) },
     };
     if (this->html5Unmanaged)
     {
@@ -277,6 +650,11 @@ void CDataBroadcastingWV2::LaunchHtml5(const nlohmann::json& launch)
         return;
     }
     auto url = launch.value("url", std::string());
+    {
+        auto first = url.find_first_not_of(" \t\r\n");
+        auto last = url.find_last_not_of(" \t\r\n");
+        url = first == std::string::npos ? std::string() : url.substr(first, last - first + 1);
+    }
     if (!(url.starts_with("http://") || url.starts_with("https://")))
     {
         this->m_pApp->AddLog((L"HTML5アプリケーションのURLが不正です: " + utf8StrToWString(url.c_str())).c_str(), TVTest::LOG_TYPE_WARNING);
@@ -284,11 +662,14 @@ void CDataBroadcastingWV2::LaunchHtml5(const nlohmann::json& launch)
     }
     this->m_pApp->AddLog((L"HTML5アプリケーションを起動します: " + utf8StrToWString(url.c_str())).c_str(), TVTest::LOG_TYPE_INFORMATION);
     this->html5Launch = launch;
+    // profileとurlは正規化して保持する (以降の判定・UA切替で表記ゆれを出さない)
+    this->html5Launch["profile"] = NormalizeProfile(launch.value("profile", std::string("hybridcast")));
+    this->html5Launch["url"] = url;
     this->html5Unmanaged = launch.value("unmanaged", false);
     // 毎回読み込む (開発中に差し替えられるように)
     this->html5RuntimeScript.clear();
     {
-        auto resourceDirectory = this->GetIniItem(L"ResourceDirectory", this->resourceDirectory.c_str());
+        auto resourceDirectory = TrimWideSetting(this->GetIniItem(L"ResourceDirectory", this->resourceDirectory.c_str()));
         std::ifstream ifs(std::filesystem::path(resourceDirectory) / L"dist" / L"aribhtml5_runtime.js", std::ios::binary);
         if (ifs)
         {
@@ -337,22 +718,18 @@ void CDataBroadcastingWV2::CreateHtml5WebView()
         settings->put_IsScriptEnabled(TRUE);
         settings->put_AreDefaultScriptDialogsEnabled(TRUE);
         settings->put_IsWebMessageEnabled(TRUE);
-        settings->put_AreDefaultContextMenusEnabled(this->GetIniItem(L"Html5Debug", 0) != 0);
+        settings->put_AreDefaultContextMenusEnabled(BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"Html5Debug", L"0"), false));
         settings->put_IsStatusBarEnabled(FALSE);
         settings->put_IsZoomControlEnabled(FALSE);
-        if (auto settings2 = settings.try_query<ICoreWebView2Settings2>())
+        // User-Agentはここでは固定しない。コントローラ再利用時にも
+        // 用途 (Hybridcast / BS4K) とini上書きが効くよう、NavigateHtml5で
+        // ナビゲーション前に毎回設定し直す。ここでは素のUAだけ保持する
+        CaptureBaseUserAgent(this->html5WebView.get());
+        if (auto webView3 = this->html5WebView.try_query<ICoreWebView2_3>())
         {
-            wil::unique_cotaskmem_string ua;
-            settings2->get_UserAgent(ua.put());
-            auto profile = this->html5Launch.value("profile", std::string("hybridcast"));
-            std::wstring custom = profile == "bs4k"
-                ? this->GetIniItem(L"Html5UserAgentBS4K", L"")
-                : this->GetIniItem(L"Html5UserAgent", L"");
-            if (custom.empty())
-            {
-                custom = this->BuildUserAgent(profile, ua.get() ? std::wstring(ua.get()) : std::wstring());
-            }
-            settings2->put_UserAgent(custom.c_str());
+            auto resourceDirectory = TrimWideSetting(this->GetIniItem(L"ResourceDirectory", this->resourceDirectory.c_str()));
+            webView3->SetVirtualHostNameToFolderMapping(L"TVTDataBroadcastingHybrid.invalid",
+                resourceDirectory.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
         }
         HWND parent = this->hContainerWnd;
         this->webViewController->get_ParentWindow(&parent);
@@ -462,14 +839,39 @@ void CDataBroadcastingWV2::NavigateHtml5()
     {
         return;
     }
+    // 用途ごとにUser-Agentを設定し直す。コントローラを再利用しても
+    // Hybridcast / BS4Kの切替とHtml5UserAgentBS4K等の上書きが効く。
+    // put_UserAgentは次回ナビゲーションから有効なため、ここで
+    // about:blankと本URLへの遷移より前に設定する
+    {
+        auto baseUserAgent = CaptureBaseUserAgent(this->webView.get());
+        auto profile = NormalizeProfile(this->html5Launch.value("profile", std::string("hybridcast")));
+        ApplyWebViewUserAgent(this->html5WebView.get(), ResolveHtml5UserAgent(profile, baseUserAgent,
+            [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
+            [this](const std::string& p, const std::wstring& base) { return this->BuildUserAgent(p, base); }));
+        SyncProxySettingsFromIni(this->proxySession.get(), baseUserAgent,
+            [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
+            [this](const std::string& p, const std::wstring& base) { return this->BuildUserAgent(p, base); });
+        wil::com_ptr<ICoreWebView2Settings> settings;
+        if (SUCCEEDED(this->html5WebView->get_Settings(settings.put())) && settings)
+        {
+            settings->put_AreDefaultContextMenusEnabled(BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"Html5Debug", L"0"), false));
+        }
+    }
     if (!this->html5ScriptId.empty())
     {
         this->html5WebView->RemoveScriptToExecuteOnDocumentCreated(this->html5ScriptId.c_str());
         this->html5ScriptId.clear();
     }
     auto script = utf8StrToWString((this->BuildHtml5ConfigScript() + this->html5RuntimeScript).c_str());
+    auto generation = this->BumpHtml5Generation();
     this->html5WebView->AddScriptToExecuteOnDocumentCreated(script.c_str(), Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
-        [this](HRESULT error, LPCWSTR id) -> HRESULT {
+        [this, generation](HRESULT error, LPCWSTR id) -> HRESULT {
+        if (!this->IsCurrentHtml5Generation(generation) || this->html5StopRequested)
+        {
+            // 生成中に停止・差し替えされた場合は後から表示しない
+            return S_OK;
+        }
         if (SUCCEEDED(error) && id)
         {
             this->html5ScriptId = id;
@@ -810,6 +1212,11 @@ bool CDataBroadcastingWV2::OnHtml5Command(int ID)
     case IDC_KEY_RELOAD:
         if (this->html5WebView)
         {
+            // iniのUser-Agent上書き変更も再読み込みで反映する
+            auto profile = NormalizeProfile(this->html5Launch.value("profile", std::string("hybridcast")));
+            ApplyWebViewUserAgent(this->html5WebView.get(), ResolveHtml5UserAgent(profile, CaptureBaseUserAgent(this->webView.get()),
+                [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
+                [this](const std::string& p, const std::wstring& base) { return this->BuildUserAgent(p, base); }));
             this->html5WebView->Reload();
         }
         return true;
@@ -834,28 +1241,29 @@ void CDataBroadcastingWV2::LoadHtml5Storage()
         return;
     }
     this->html5StorageLoaded = true;
-    // 共通領域・事業者専用領域・証明書関連を分けて保存する。
-    // 旧形式の単一ファイルも読み込む。
-    for (const wchar_t* name : { L"aribhtml5_storage.json", L"aribhtml5_storage_local.json", L"aribhtml5_storage_cert.json" })
+    // 共通・事業者専用・証明書領域を分けて保存する。証明書ファイル由来の
+    // 項目は証明書領域として読み、キー名では判定しない。
+    const struct { const wchar_t* name; Html5StorageArea area; } files[] = {
+        { L"aribhtml5_storage.json", Html5StorageArea::Common },
+        { L"aribhtml5_storage_local.json", Html5StorageArea::Local },
+        { L"aribhtml5_storage_cert.json", Html5StorageArea::Cert },
+    };
+    for (auto&& file : files)
     {
-        std::ifstream ifs(std::filesystem::path(this->baseDirectory) / name, std::ios::binary);
-        if (!ifs)
+        nlohmann::json json;
+        bool existed = false;
+        if (!this->ReadJsonFileWithCorruptBackup(
+                std::filesystem::path(this->baseDirectory) / file.name, json, existed)
+            || !json.is_object())
         {
             continue;
         }
-        try
+        for (auto&& [k, v] : json.items())
         {
-            auto json = nlohmann::json::parse(ifs);
-            for (auto&& [k, v] : json.items())
+            if (v.is_string())
             {
-                if (v.is_string())
-                {
-                    this->html5Storage[k] = v.get<std::string>();
-                }
+                this->SetHtml5StorageEntry(k, v.get<std::string>(), file.area);
             }
-        }
-        catch (...)
-        {
         }
     }
 }
@@ -867,34 +1275,31 @@ void CDataBroadcastingWV2::SaveHtml5Storage()
     nlohmann::json cert = nlohmann::json::object();
     for (auto&& [k, v] : this->html5Storage)
     {
-        // greg/uregは不揮発ではない
-        if (k.starts_with("greg") || k.starts_with("ureg"))
+        auto area = this->ClassifyHtml5StorageKey(k, "");
+        auto it = this->html5StorageAreas.find(k);
+        if (it != this->html5StorageAreas.end())
         {
-            continue;
+            area = it->second;
         }
-        auto lower = k;
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-        if (lower.find("cert") != std::string::npos)
+        if (area == Html5StorageArea::Cert)
         {
             cert[k] = v;
         }
-        else if (k.find(":_wlocal") != std::string::npos || k.find(":_local") != std::string::npos
-            || k.starts_with("_wlocal") || k.starts_with("_local"))
+        else if (area == Html5StorageArea::Local)
         {
             local[k] = v;
         }
-        else
+        else if (area != Html5StorageArea::Volatile)
         {
             common[k] = v;
         }
     }
-    auto write = [this](const wchar_t* name, const nlohmann::json& json) {
-        std::ofstream ofs(std::filesystem::path(this->baseDirectory) / name, std::ios::binary | std::ios::trunc);
-        ofs << json.dump();
-    };
-    write(L"aribhtml5_storage.json", common);
-    write(L"aribhtml5_storage_local.json", local);
-    write(L"aribhtml5_storage_cert.json", cert);
+    this->WriteTextFileAtomically(
+        std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage.json", common.dump());
+    this->WriteTextFileAtomically(
+        std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage_local.json", local.dump());
+    this->WriteTextFileAtomically(
+        std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage_cert.json", cert.dump());
 }
 
 nlohmann::json CDataBroadcastingWV2::HandleHtml5NativeRPC(const std::string& method, const nlohmann::json& params, bool& handled)
@@ -912,8 +1317,8 @@ nlohmann::json CDataBroadcastingWV2::HandleHtml5NativeRPC(const std::string& met
         }
         if (method == "storageGet")
         {
-            auto it = this->html5Storage.find(scoped);
-            if (it == this->html5Storage.end())
+            auto value = this->GetHtml5StorageEntry(scoped);
+            if (!value)
             {
                 if (key == "_prefecture" || key == "_regioncode" || key == "_zipcode")
                 {
@@ -921,7 +1326,7 @@ nlohmann::json CDataBroadcastingWV2::HandleHtml5NativeRPC(const std::string& met
                 }
                 return nullptr;
             }
-            return it->second;
+            return *value;
         }
         if (method == "storageSet")
         {
@@ -931,11 +1336,12 @@ nlohmann::json CDataBroadcastingWV2::HandleHtml5NativeRPC(const std::string& met
             {
                 return "quota";
             }
-            this->html5Storage[scoped] = value;
+            this->SetHtml5StorageEntry(scoped, value,
+                this->ClassifyHtml5StorageKey(scoped, params.value("area", std::string())));
         }
         else
         {
-            this->html5Storage.erase(scoped);
+            this->RemoveHtml5StorageEntry(scoped);
         }
         if (!key.starts_with("greg") && !key.starts_with("ureg"))
         {
@@ -957,11 +1363,15 @@ nlohmann::json CDataBroadcastingWV2::HandleHtml5NativeRPC(const std::string& met
     }
     if (method == "getBrowserVersion")
     {
-        return wstrToUTF8String(this->GetIniItem(L"Html5BrowserVersion", L"1.0").c_str());
+        return wstrToUTF8String(NormalizeVersionPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"), L"1.0").c_str());
     }
     if (method == "getEventMask")
     {
-        return this->GetIniItem(L"Html5EventMask", 0xffff);
+        return this->GetHtml5EventMask();
+    }
+    if (method == "getCASystemId")
+    {
+        return this->GetCASystemId();
     }
     if (method == "isCommonEvent")
     {
@@ -1128,7 +1538,7 @@ HRESULT CDataBroadcastingWV2::OnHtml5WebResourceRequested(ICoreWebView2WebResour
         wil::com_ptr<ICoreWebView2Deferral> deferral;
         if (SUCCEEDED(args->GetDeferral(deferral.put())))
         {
-            this->db4kPending.push_back({ wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs>(args), deferral, path, GetTickCount64() + 15000 });
+            this->db4kPending.push_back({ wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs>(args), deferral, path, GetTickCount64() + (ULONGLONG)this->GetDB4KPendingTimeoutMs() });
             return S_OK;
         }
         wil::com_ptr<ICoreWebView2WebResourceResponse> response;
@@ -1287,8 +1697,48 @@ bool CDataBroadcastingWV2::GetDB4KFile(LPCWSTR path, std::vector<BYTE>& data, st
             decoded += p[i];
         }
     }
-    // URL = baseurl + base_directory_path + directory_node_path + file_name
-    // DB4K_GetFileByPathはdirectory_node_path + file_nameで引けるので先頭から1階層ずつ削って探す
+    // ファイル一覧が取れる場合は、完全一致かセグメント境界の一意な
+    // 接尾一致だけを採用し、同名ファイルの取り違えを防ぐ
+    if (g_db4k.listFiles)
+    {
+        uint32_t listSize = 0;
+        if (g_db4k.listFiles(nullptr, &listSize) && listSize > 0 && listSize < 16 * 1024 * 1024)
+        {
+            std::string list(listSize, '\0');
+            if (g_db4k.listFiles(list.data(), &listSize))
+            {
+                list.resize(listSize);
+                auto chosen = this->ChooseUniqueDB4KFile(list, decoded);
+                if (!chosen)
+                {
+                    return false;
+                }
+                uint32_t size = 0;
+                if (!g_db4k.getFileByPath(chosen->c_str(), nullptr, &size))
+                {
+                    return false;
+                }
+                data.resize(size);
+                if (!g_db4k.getFileByPath(chosen->c_str(), data.data(), &size))
+                {
+                    return false;
+                }
+                data.resize(size);
+                contentType = GuessContentType(*chosen);
+                char type[256] = {};
+                if (g_db4k.getFileContentType && g_db4k.getFileContentType(chosen->c_str(), type, sizeof(type)) && type[0])
+                {
+                    contentType = utf8StrToWString(type);
+                    if (contentType.starts_with(L"text/") && contentType.find(L"charset") == std::wstring::npos)
+                    {
+                        contentType += L"; charset=utf-8";
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    // 一覧が無い場合のみ従来の階層削りで探す
     std::vector<std::string> candidates;
     std::string rest = decoded;
     while (!rest.empty())
@@ -1345,11 +1795,25 @@ void CDataBroadcastingWV2::CheckDB4K()
         g_db4kNotifyWnd = this->hMessageWnd;
         g_db4k.setCallback(DB4KCallback, this);
     }
+    {
+        static bool abiChecked = false;
+        if (!abiChecked)
+        {
+            abiChecked = true;
+            std::string report;
+            HMODULE module = GetModuleHandleW(L"BonDriver_dantto4k.dll");
+            if (module && !this->CheckDB4KModuleAbi(module, report))
+            {
+                this->m_pApp->AddLog((L"BS4K連携モジュールのABI確認に失敗しました: "
+                    + utf8StrToWString(report.c_str())).c_str(), TVTest::LOG_TYPE_WARNING);
+            }
+        }
+    }
     int events = g_db4kPendingEvents.exchange(0);
     DB4KAppInfo info = {};
     bool valid = g_db4k.getApplicationInfo(&info) && info.valid;
     std::string key = valid ? std::to_string(info.organizationId) + "." + std::to_string(info.applicationId) + ":" + info.entryPointUrl : "";
-    if (this->html5Active && this->html5Launch.value("profile", std::string()) == "bs4k")
+    if (this->html5Active && NormalizeProfile(this->html5Launch.value("profile", std::string())) == "bs4k")
     {
         // KILLまたはAITが無くなった場合は終了 (TR-B39 表11-1)
         if (!valid || info.controlCode == 0x04 || key != this->db4kRunningKey)
@@ -1603,28 +2067,23 @@ void CDataBroadcastingWV2::LoadReservations()
         return;
     }
     this->reservationsLoaded = true;
-    std::ifstream ifs(std::filesystem::path(this->baseDirectory) / L"reservations.json", std::ios::binary);
-    if (!ifs)
+    nlohmann::json json;
+    bool existed = false;
+    if (!this->ReadJsonFileWithCorruptBackup(
+            std::filesystem::path(this->baseDirectory) / L"reservations.json", json, existed)
+        || !json.is_array())
     {
         return;
     }
-    try
+    this->reservations = nlohmann::json::array();
+    for (auto&& r : json)
     {
-        auto json = nlohmann::json::parse(ifs);
-        if (json.is_array())
+        std::string error;
+        if (ValidReservation(r) && this->ValidateReservationForStorage(r, error)
+            && this->reservations.size() < 256)
         {
-            this->reservations = nlohmann::json::array();
-            for (auto&& r : json)
-            {
-                if (ValidReservation(r) && this->reservations.size() < 256)
-                {
-                    this->reservations.push_back(r);
-                }
-            }
+            this->reservations.push_back(r);
         }
-    }
-    catch (...)
-    {
     }
 }
 
@@ -1635,32 +2094,50 @@ void CDataBroadcastingWV2::SaveReservations()
         std::lock_guard<std::mutex> lock(this->reservationsMutex);
         snapshot = this->reservations;
     }
-    std::ofstream ofs(std::filesystem::path(this->baseDirectory) / L"reservations.json", std::ios::binary | std::ios::trunc);
-    ofs << snapshot.dump();
+    this->WriteTextFileAtomically(
+        std::filesystem::path(this->baseDirectory) / L"reservations.json", snapshot.dump());
 }
 
 void CDataBroadcastingWV2::ReplaceReservations(const nlohmann::json& value)
 {
     this->LoadReservations();
+    if (!value.is_array())
+    {
+        this->m_pApp->AddLog(L"予約の置換データが配列ではないため、既存の予約を保持しました。", TVTest::LOG_TYPE_WARNING);
+        return;
+    }
+    nlohmann::json next = nlohmann::json::array();
+    for (auto&& r : value)
+    {
+        std::string error;
+        if (ValidReservation(r) && this->ValidateReservationForStorage(r, error) && next.size() < 256)
+        {
+            next.push_back(r);
+        }
+        else
+        {
+            this->m_pApp->AddLog((L"不正な予約を除外しました: " + utf8StrToWString(error.c_str())).c_str(),
+                TVTest::LOG_TYPE_WARNING);
+        }
+    }
+    auto conflicts = this->FindReservationConflicts(next);
+    if (conflicts.is_array() && !conflicts.empty())
+    {
+        this->m_pApp->AddLog(L"予約に競合または実行不能な項目があります。競合する録画は開始時に警告して開始しません。",
+            TVTest::LOG_TYPE_WARNING);
+    }
     {
         std::lock_guard<std::mutex> lock(this->reservationsMutex);
-        this->reservations = nlohmann::json::array();
-        if (value.is_array())
-        {
-            for (auto&& r : value)
-            {
-                if (ValidReservation(r) && this->reservations.size() < 256)
-                {
-                    this->reservations.push_back(r);
-                }
-            }
-        }
+        this->reservations = next;
     }
     this->SaveReservations();
 }
 
 void CDataBroadcastingWV2::CheckReservations()
 {
+    SyncProxySettingsFromIni(this->proxySession.get(), CaptureBaseUserAgent(this->webView.get()),
+        [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
+        [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
     this->LoadReservations();
     auto now = UnixMillisNow();
     std::vector<nlohmann::json> due;
@@ -1680,10 +2157,17 @@ void CDataBroadcastingWV2::CheckReservations()
             if (start > 0 && start <= now + 2000)
             {
                 changed = true;
-                // 10分以上過ぎたものは実行しない
                 if (start >= now - 10 * 60 * 1000)
                 {
                     due.push_back(r);
+                }
+                if (IsSeriesReservation(r))
+                {
+                    // シリーズ予約は消さず、次回放送を探す状態に戻す
+                    auto next = r;
+                    next["startTimeUnixMillis"] = nullptr;
+                    next["eventId"] = nullptr;
+                    kept.push_back(next);
                 }
                 continue;
             }
@@ -1716,11 +2200,14 @@ void CDataBroadcastingWV2::CheckReservations()
                 TVTest::RecordInfo info = {};
                 info.Size = sizeof(info);
                 long long duration = r.value("durationSeconds", 0LL);
-                if (duration > 0)
+                if (duration <= 0)
                 {
-                    info.StopTimeSpec = TVTest::RECORD_STOP_DURATION;
-                    info.StopTime.Duration = (ULONGLONG)duration * 1000;
+                    // 長さ不明でも無期限録画にしない (上限3時間)
+                    duration = 3 * 60 * 60;
+                    this->m_pApp->AddLog(L"録画予約の長さが不明なため、上限3時間で開始します。", TVTest::LOG_TYPE_WARNING);
                 }
+                info.StopTimeSpec = TVTest::RECORD_STOP_DURATION;
+                info.StopTime.Duration = (ULONGLONG)duration * 1000;
                 if (!this->m_pApp->StartRecord(&info))
                 {
                     this->m_pApp->AddLog(L"録画予約の開始に失敗しました。", TVTest::LOG_TYPE_ERROR);
@@ -1728,42 +2215,6 @@ void CDataBroadcastingWV2::CheckReservations()
             }
         }
     }
-}
-
-static std::wstring SanitizeUserAgentPart(std::wstring value)
-{
-    for (auto&& c : value)
-    {
-        if (c == L'(' || c == L')' || c == L';' || c == L'\r' || c == L'\n')
-        {
-            c = L'_';
-        }
-    }
-    if (value.size() > 64)
-    {
-        value.resize(64);
-    }
-    return value;
-}
-
-// 設定値の比較用に前後の空白を取り除き、ASCII英字を小文字化する
-static std::wstring NormalizeSettingValue(std::wstring value)
-{
-    auto first = value.find_first_not_of(L" \t\r\n");
-    if (first == std::wstring::npos)
-    {
-        return {};
-    }
-    auto last = value.find_last_not_of(L" \t\r\n");
-    value = value.substr(first, last - first + 1);
-    for (auto&& c : value)
-    {
-        if (c >= L'A' && c <= L'Z')
-        {
-            c = (wchar_t)(c - L'A' + L'a');
-        }
-    }
-    return value;
 }
 
 // User-Agentの先頭に置く製品トークン用に空白をハイフンへ寄せる
@@ -1781,27 +2232,46 @@ static std::wstring UserAgentProductToken(std::wstring value)
 
 std::wstring CDataBroadcastingWV2::BuildUserAgent(const std::string& profile, const std::wstring& baseUserAgent)
 {
-    auto maker = SanitizeUserAgentPart(this->GetIniItem(L"Html5MakerId", L"00"));
-    auto model = SanitizeUserAgentPart(this->GetIniItem(L"Html5ModelName", L"TVTest"));
-    auto version = SanitizeUserAgentPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"));
+    // makeridは6桁16進表記 (既定000000。旧既定の00等もゼロ埋めして整える)
+    auto maker = NormalizeMakerId(this->GetIniItem(L"Html5MakerId", L"000000"));
+    auto model = NormalizeVersionPart(this->GetIniItem(L"Html5ModelName", L"TVTest"), L"TVTest");
+    auto browserVersion = NormalizeVersionPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"), L"1.0");
+    // サービス版数 (Hybridcast/1.0等の/以降) はブラウザ版数とは分離する。
+    // Html5ServiceVersion未設定時は従来互換: standardのHybridcastのみ
+    // ブラウザ版数を流用し、それ以外は1.0固定だった従来の値を保つ
+    auto serviceVersionSetting = SanitizeUserAgentPart(this->GetIniItem(L"Html5ServiceVersion", L""));
     // Html5UserAgentFormat: standard (既定) / detailed / token / legacy
     // 未知の値はstandardとして扱う。Html5UserAgent等で全体を上書きした場合はそちらが優先される
-    auto format = NormalizeSettingValue(this->GetIniItem(L"Html5UserAgentFormat", L"standard"));
-    bool bs4k = profile == "bs4k";
-    std::wstring serviceName = bs4k ? L"A-PAB" : L"Hybridcast";
+    auto format = BroadcastSettings::NormalizeBroadcastSetting(this->GetIniItem(L"Html5UserAgentFormat", L"standard"));
+    auto normalizedProfile = NormalizeProfile(profile);
+    bool bs4k = normalizedProfile == "bs4k";
+    bool bml = normalizedProfile == "bml";
+    std::wstring serviceName = bs4k ? L"A-PAB" : bml ? L"BML" : L"Hybridcast";
     std::wstring resolution = bs4k ? L"4K,4K" : L"HD,4K";
+    auto serviceVersion = [&serviceVersionSetting, &browserVersion, &format, bs4k, bml]() {
+        if (!serviceVersionSetting.empty())
+        {
+            return serviceVersionSetting;
+        }
+        if (format != L"detailed" && format != L"token" && format != L"legacy" && !bs4k && !bml)
+        {
+            return browserVersion;
+        }
+        return std::wstring(L"1.0");
+    }();
     if (format == L"detailed")
     {
         // 放送サービス情報と受信機情報を括弧内にまとめた詳細形式
-        return L"Mozilla/5.0 (Linux; " + serviceName + L"/1.0 (" + resolution + L";" + maker + L";" + model + L";" + version + L";0001;); "
-            + L"DataBroadcastBrowser/" + version + L" (" + maker + L";" + model + L";0001;0001); CC/JPN) "
-            + L"TVTDataBroadcastingHybrid/" + version;
+        return L"Mozilla/5.0 (Linux; " + serviceName + L"/" + serviceVersion + L" (" + resolution + L";" + maker + L";" + model + L";" + browserVersion + L";0001;); "
+            + L"DataBroadcastBrowser/" + browserVersion + L" (" + maker + L";" + model + L";0001;0001); CC/JPN) "
+            + L"TVTDataBroadcastingHybrid/" + browserVersion;
     }
     if (format == L"token")
     {
-        // 製品トークンを先頭に置く形式
-        return UserAgentProductToken(model) + L" " + serviceName + L"/1.0 (" + resolution + L";" + maker + L";" + model + L";0004;0001;) "
-            + L"TVTDataBroadcastingHybrid/" + version;
+        // 製品トークンを先頭に置く形式。末尾の版数フィールドは
+        // 他形式と揃えた4桁ゼロ埋め表記にする
+        return UserAgentProductToken(model) + L" " + serviceName + L"/" + serviceVersion + L" (" + resolution + L";" + maker + L";" + model + L";0001;0001;) "
+            + L"TVTDataBroadcastingHybrid/" + browserVersion;
     }
     if (format == L"legacy")
     {
@@ -1809,8 +2279,8 @@ std::wstring CDataBroadcastingWV2::BuildUserAgent(const std::string& profile, co
         std::wstring browser = baseUserAgent.empty()
             ? std::wstring(L"Mozilla/5.0 (Linux) AppleWebKit/537.36 (KHTML, like Gecko)")
             : baseUserAgent;
-        return UserAgentProductToken(model) + L" " + serviceName + L"/1.0 (" + resolution + L";" + maker + L";" + model + L";0;80;) "
-            + browser + L" TVTDataBroadcastingHybrid/" + version;
+        return UserAgentProductToken(model) + L" " + serviceName + L"/" + serviceVersion + L" (" + resolution + L";" + maker + L";" + model + L";0001;0001;) "
+            + browser + L" TVTDataBroadcastingHybrid/" + browserVersion;
     }
     // standard: ブラウザ既定のUser-Agentの末尾に放送サービス情報を追加する従来形式
     std::wstring result = baseUserAgent;
@@ -1820,11 +2290,12 @@ std::wstring CDataBroadcastingWV2::BuildUserAgent(const std::string& profile, co
     }
     if (bs4k)
     {
-        result += L"A-PAB/1.0 (3840x2160;" + maker + L";" + model + L";" + version + L";)";
+        // 解像度フィールドは3840x2160ではなく4K,4K型で表す
+        result += L"A-PAB/" + serviceVersion + L" (4K,4K;" + maker + L";" + model + L";" + browserVersion + L";)";
     }
     else
     {
-        result += L"Hybridcast/" + version + L" (" + maker + L";" + model + L";TVTDataBroadcastingHybrid;" + version + L";)";
+        result += serviceName + L"/" + serviceVersion + L" (" + maker + L";" + model + L";TVTDataBroadcastingHybrid;" + browserVersion + L";)";
     }
     return result;
 }
@@ -2114,7 +2585,9 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
     std::string method, path;
     firstLine >> method >> path;
     auto headers = ParseHttpHeaders(head);
-    if (!token.empty())
+    bool publicPath = (method == "GET" && path == "/companion/description.xml")
+        || (method == "GET" && path == "/apps");
+    if (!token.empty() && !publicPath)
     {
         auto authorization = headers.count("authorization") ? headers["authorization"] : std::string();
         auto headerToken = headers.count("x-companion-token") ? headers["x-companion-token"] : std::string();
@@ -2162,23 +2635,68 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
             "<friendlyName>TVTDataBroadcastingHybrid</friendlyName>"
             "<manufacturer>TVTDataBroadcastingHybrid</manufacturer>"
             "<modelName>TVTDataBroadcastingHybrid</modelName>"
-            "<UDN>uuid:tvtdatabroadcastinghybrid-companion</UDN></device></root>";
+            "<UDN>uuid:" + this->GetOrCreateCompanionUdn() + "</UDN></device></root>";
+        auto host = headers.count("host") ? headers["host"] : std::string("127.0.0.1");
+        SendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\n"
+            "Application-URL: http://" + host + "/apps\r\nContent-Length: "
+            + std::to_string(xml.size()) + "\r\nConnection: close\r\n\r\n" + xml);
+    }
+    else if (method == "GET" && path == "/apps")
+    {
+        auto host = headers.count("host") ? headers["host"] : std::string("127.0.0.1");
+        std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            "<apps><app><name>TVTDataBroadcastingHybrid</name>"
+            "<url>http://" + host + "/apps/TVTDataBroadcastingHybrid</url></app></apps>";
         SendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: "
             + std::to_string(xml.size()) + "\r\nConnection: close\r\n\r\n" + xml);
+    }
+    else if ((method == "POST" || method == "GET") && path.rfind("/apps/", 0) == 0)
+    {
+        // DIAL形式の起動。URLはクエリまたはJSON本文のurlで受ける
+        std::string url;
+        auto queryPos = path.find("url=");
+        if (queryPos != std::string::npos)
+        {
+            url = path.substr(queryPos + 4);
+            auto amp = url.find('&');
+            if (amp != std::string::npos) url.resize(amp);
+        }
+        if (url.empty() && !body.empty())
+        {
+            try { url = nlohmann::json::parse(body).value("url", std::string()); } catch (...) {}
+        }
+        if (url.starts_with("http://") || url.starts_with("https://"))
+        {
+            bool queued = this->TryQueueCompanionMessage({ { "type", "launch" }, { "url", url } });
+            SendAll(client, std::string("HTTP/1.1 ") + (queued ? "201 Created" : "503 Service Unavailable")
+                + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        else
+        {
+            SendAll(client, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
     }
     else if (method == "POST" && path == "/companion/message")
     {
         try
         {
             auto message = nlohmann::json::parse(body);
-            if (message.is_object() && message.value("type", std::string()).size() > 0)
+            std::string error;
+            if (!this->ValidateCompanionMessage(message, error))
             {
-                this->QueueCompanionMessage(message);
+                auto payload = nlohmann::json{ { "ok", false }, { "error", error } }.dump();
+                SendAll(client, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+                    + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
+            }
+            else if (this->TryQueueCompanionMessage(message))
+            {
                 sendJson({ { "ok", true } });
             }
             else
             {
-                sendJson({ { "ok", false } });
+                auto payload = nlohmann::json{ { "ok", false }, { "error", "queue full" } }.dump();
+                SendAll(client, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+                    + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
             }
         }
         catch (...)
@@ -2303,7 +2821,7 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
                             }
                             else
                             {
-                                this->QueueCompanionMessage(message);
+                                this->TryQueueCompanionMessage(message);
                             }
                         }
                     }
@@ -2436,14 +2954,33 @@ void CDataBroadcastingWV2::CompanionDiscoveryLoop(int port, std::string advertis
             {
                 continue;
             }
+            std::string usn = "uuid:" + this->GetOrCreateCompanionUdn()
+                + "::urn:dial-multiscreen-org:service:dial:1";
+            std::string location = "http://" + advertiseAddress + ":" + std::to_string(port)
+                + "/companion/description.xml";
             std::string response = "HTTP/1.1 200 OK\r\n"
                 "CACHE-CONTROL: max-age=1800\r\n"
                 "EXT:\r\n"
-                "LOCATION: http://" + advertiseAddress + ":" + std::to_string(port) + "/companion/description.xml\r\n"
+                "LOCATION: " + location + "\r\n"
                 "SERVER: TVTDataBroadcastingHybrid/1.0 UPnP/1.1\r\n"
                 "ST: urn:dial-multiscreen-org:service:dial:1\r\n"
-                "USN: uuid:tvtdatabroadcastinghybrid-companion::urn:dial-multiscreen-org:service:dial:1\r\n\r\n";
+                "USN: " + usn + "\r\n\r\n";
             sendto(socketHandle, response.data(), (int)response.size(), 0, (sockaddr*)&sender, senderSize);
+            // NOTIFY (ssdp:alive) もマルチキャストへ送る
+            sockaddr_in multicast = {};
+            multicast.sin_family = AF_INET;
+            multicast.sin_port = htons(1900);
+            InetPtonA(AF_INET, "239.255.255.250", &multicast.sin_addr);
+            std::string notify = "NOTIFY * HTTP/1.1\r\n"
+                "HOST: 239.255.255.250:1900\r\n"
+                "CACHE-CONTROL: max-age=1800\r\n"
+                "LOCATION: " + location + "\r\n"
+                "NT: urn:dial-multiscreen-org:service:dial:1\r\n"
+                "NTS: ssdp:alive\r\n"
+                "SERVER: TVTDataBroadcastingHybrid/1.0 UPnP/1.1\r\n"
+                "USN: " + usn + "\r\n\r\n";
+            sendto(socketHandle, notify.data(), (int)notify.size(), 0,
+                (sockaddr*)&multicast, sizeof(multicast));
         }
     }
     closesocket(socketHandle);
@@ -2457,9 +2994,19 @@ void CDataBroadcastingWV2::StartCompanion()
     {
         return;
     }
-    auto bindAddress = wstrToUTF8String(this->GetIniItem(L"CompanionBindAddress", L"127.0.0.1").c_str());
-    auto token = wstrToUTF8String(this->GetIniItem(L"CompanionToken", L"").c_str());
-    bool loopback = bindAddress == "127.0.0.1" || bindAddress == "::1";
+    auto bindAddress = wstrToUTF8String(TrimWideSetting(this->GetIniItem(L"CompanionBindAddress", L"127.0.0.1")).c_str());
+    if (bindAddress == "localhost")
+    {
+        bindAddress = "127.0.0.1";
+    }
+    auto token = wstrToUTF8String(TrimWideSetting(this->GetIniItem(L"CompanionToken", L"")).c_str());
+    if (bindAddress.find(':') != std::string::npos)
+    {
+        // IPv6待ち受けは未対応。無言で失敗させず明示する
+        this->m_pApp->AddLog(L"外部端末連携のIPv6アドレス指定は未対応です。IPv4アドレスを指定してください。", TVTest::LOG_TYPE_ERROR);
+        return;
+    }
+    bool loopback = IsCompanionLoopbackAddress(bindAddress);
     if (!loopback && token.empty())
     {
         this->m_pApp->AddLog(L"外部端末連携は、ループバック以外で待ち受ける場合にCompanionTokenの設定が必要です。", TVTest::LOG_TYPE_ERROR);
@@ -2469,9 +3016,10 @@ void CDataBroadcastingWV2::StartCompanion()
     this->companionThread = std::thread([this, port, bindAddress, token]() {
         this->CompanionLoop(port, bindAddress, token);
     });
-    if (this->GetIniItem(L"CompanionDiscovery", 0) != 0)
+    if (BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"CompanionDiscovery", L"0"), false))
     {
-        auto advertise = wstrToUTF8String(this->GetIniItem(L"CompanionAdvertiseAddress", L"127.0.0.1").c_str());
+        auto advertise = this->ResolveCompanionAdvertiseAddress(bindAddress,
+            wstrToUTF8String(TrimWideSetting(this->GetIniItem(L"CompanionAdvertiseAddress", L"")).c_str()));
         this->companionDiscoveryThread = std::thread([this, port, advertise]() {
             this->CompanionDiscoveryLoop(port, advertise);
         });
