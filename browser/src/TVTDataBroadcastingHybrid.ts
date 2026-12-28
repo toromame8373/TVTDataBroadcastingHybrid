@@ -3,7 +3,7 @@ import { BMLBrowser, BMLBrowserFontFace, EPG, Indicator, IP, InputApplication, I
 import { decodeTS } from "web-bml/ts";
 import { CaptionPlayer } from "./caption_player";
 import { AITControlledAppHost, Html5AIT, Html5Application } from "./ait_controlled_app";
-import { fontStacksForMode, makeReservation, normalizeReservations, parseEventReference, removeReservation, resolveFontAssignmentMode, sameReservationTarget, upsertReservation, type Reservation } from "./receiver_features";
+import { bmlFontSources, fontStacksForMode, localFontFaceCss, makeReservation, normalizeReservations, parseEventReference, removeReservation, resolveFontAssignmentMode, sameReservationTarget, upsertReservation, type Reservation } from "./receiver_features";
 
 declare global {
     interface Window {
@@ -89,10 +89,16 @@ const contentElement = browserElement.querySelector(".data-broadcasting-browser-
 // shared: 丸ゴシック系の1書体を共通で使う (太字のウェイトは保持する)
 const fontAssignmentMode = resolveFontAssignmentMode(params.get("fontAssignment"));
 const activeFontStacks = fontStacksForMode(fontAssignmentMode);
-const roundGothic: BMLBrowserFontFace = { source: "url('../dist/KosugiMaru-Regular.woff2'), local('Kosugi Maru'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
-const boldRoundGothic: BMLBrowserFontFace = { source: "url('../dist/KosugiMaru-Bold.woff2'), local('Kosugi Maru'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
-const squareGothicFace: BMLBrowserFontFace = { source: "url('../dist/Kosugi-Regular.woff2'), local('Kosugi'), local('Yu Gothic UI'), local('Meiryo UI'), local('MS Gothic')" };
-const squareGothic: BMLBrowserFontFace = fontAssignmentMode === "shared" ? roundGothic : squareGothicFace;
+// resources/dist/ に置いたローカルフォント (local-square.ttf / local-round.ttf /
+// local-bold-round.ttf) があれば優先し、無ければ従来のwoff2・システムフォントへ落ちる
+const fontSources = bmlFontSources(fontAssignmentMode);
+const roundGothic: BMLBrowserFontFace = { source: fontSources.roundGothic };
+const boldRoundGothic: BMLBrowserFontFace = { source: fontSources.boldRoundGothic };
+const squareGothic: BMLBrowserFontFace = { source: fontSources.squareGothic };
+// 字幕などメインドキュメント側でも同じローカルフォントを使えるよう@font-faceを登録する
+const localFontStyle = document.createElement("style");
+localFontStyle.textContent = localFontFaceCss();
+document.head.append(localFontStyle);
 const ccContainer = browserElement.querySelector(".arib-video-cc-container") as HTMLElement;
 const player = new CaptionPlayer(document.createElement("video"), ccContainer, activeFontStacks.roundGothic);
 // リモコン

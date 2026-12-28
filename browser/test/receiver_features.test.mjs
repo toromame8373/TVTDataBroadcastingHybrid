@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+    bmlFontSources,
     fontStacksForMode,
+    localFontFaceCss,
+    localFontFamilies,
+    localFontFiles,
     makeReservation,
     normalizeReservations,
     parseCompanionMessage,
@@ -52,4 +56,33 @@ test("font assignment mode defaults to split and shared uses one family", () => 
     const shared = fontStacksForMode("shared");
     assert.equal(shared.squareGothic, shared.roundGothic);
     assert.equal(shared.serif, shared.roundGothic);
+});
+
+test("local fonts are preferred over the bundled fallback fonts", () => {
+    const split = bmlFontSources("split");
+    // ローカルTTF → 従来woff2 → システムフォント の順に落ちる
+    assert.match(split.squareGothic, /^url\('\.\.\/dist\/local-square\.ttf'\) format\('truetype'\), url\('\.\.\/dist\/Kosugi-Regular\.woff2'\) format\('woff2'\), local\('Kosugi'\)/);
+    assert.match(split.roundGothic, /^url\('\.\.\/dist\/local-round\.ttf'\) format\('truetype'\), url\('\.\.\/dist\/KosugiMaru-Regular\.woff2'\) format\('woff2'\), local\('Kosugi Maru'\)/);
+    assert.match(split.boldRoundGothic, /^url\('\.\.\/dist\/local-bold-round\.ttf'\) format\('truetype'\), url\('\.\.\/dist\/KosugiMaru-Bold\.woff2'\) format\('woff2'\), local\('Kosugi Maru'\)/);
+    assert.notEqual(split.squareGothic, split.roundGothic);
+    // sharedでは角も丸ゴシック系を使う
+    const shared = bmlFontSources("shared");
+    assert.equal(shared.squareGothic, shared.roundGothic);
+    assert.equal(localFontFiles.square, "local-square.ttf");
+    assert.equal(localFontFiles.round, "local-round.ttf");
+    assert.equal(localFontFiles.boldRound, "local-bold-round.ttf");
+});
+
+test("local font faces are registered for captions with bold as weight 700", () => {
+    const css = localFontFaceCss();
+    assert.match(css, new RegExp(`@font-face \\{ font-family: '${localFontFamilies.square}'; font-weight: 400;[^}]*url\\('dist/local-square\\.ttf'\\) format\\('truetype'\\)`));
+    assert.match(css, new RegExp(`@font-face \\{ font-family: '${localFontFamilies.round}'; font-weight: 400;[^}]*url\\('dist/local-round\\.ttf'\\) format\\('truetype'\\)`));
+    // 太丸は丸ゴシックの700として登録し、合成ボールドが二重にかからない
+    assert.match(css, new RegExp(`@font-face \\{ font-family: '${localFontFamilies.round}'; font-weight: 700;[^}]*url\\('dist/local-bold-round\\.ttf'\\) format\\('truetype'\\), url\\('dist/KosugiMaru-Bold\\.woff2'\\)`));
+    // 字幕用stackはローカルフォントを先頭に置き、無ければ従来stackへ落ちる
+    const split = fontStacksForMode("split");
+    assert.ok(split.roundGothic.startsWith(`'${localFontFamilies.round}', 'Kosugi Maru'`));
+    assert.ok(split.squareGothic.startsWith(`'${localFontFamilies.square}', Kosugi`));
+    const shared = fontStacksForMode("shared");
+    assert.equal(shared.squareGothic, shared.roundGothic);
 });

@@ -79,9 +79,14 @@ Plugins/
         TVTDataBroadcastingHybrid.js
         aribhtml5_runtime.js
         （web-bml 用フォント .woff2）
+        local-square.ttf       （任意。ローカルフォント・角ゴシック）
+        local-round.ttf        （任意。ローカルフォント・丸ゴシック）
+        local-bold-round.ttf   （任意。ローカルフォント・太丸ゴシック）
 ```
 
 フォント（丸ゴシック等）が必要な場合は、BML の表示用に woff2 を `resources/dist/` に置いてください。
+
+手元の TTF フォントを使いたい場合は、`resources/dist/` に `local-square.ttf`（角ゴシック）、`local-round.ttf`（丸ゴシック）、`local-bold-round.ttf`（太丸ゴシック）の名前で置くだけで、BML 表示と字幕に優先して使われます。置いていない書体は従来の woff2 フォント、次にシステムフォントへ自動で落ちるため、3点すべてを揃える必要はありません。フォントファイル自体は同梱していません。
 
 ## 使い方
 

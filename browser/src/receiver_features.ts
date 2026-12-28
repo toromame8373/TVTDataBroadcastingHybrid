@@ -194,15 +194,64 @@ export function resolveFontAssignmentMode(value: unknown): FontAssignmentMode {
     return typeof value === "string" && value.trim().toLowerCase() === "shared" ? "shared" : "split";
 }
 
-const roundGothicStack = "'Kosugi Maru', 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif";
-const squareGothicStack = "Kosugi, 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif";
+// ローカルフォント: resources/dist/ に決まった名前で置いたTTFを優先して使う。
+// 置いていない/読めない場合は従来のwoff2、次にシステムフォントへ落ちる。
+export const localFontFiles = {
+    square: "local-square.ttf",
+    round: "local-round.ttf",
+    boldRound: "local-bold-round.ttf",
+} as const;
+
+// 太丸は丸ゴシックの太字ウェイトとして登録し、合成ボールドが二重にかからないようにする
+export const localFontFamilies = {
+    square: "Local Square Gothic",
+    round: "Local Round Gothic",
+} as const;
+
+const fallbackFontFiles = {
+    square: "Kosugi-Regular.woff2",
+    round: "KosugiMaru-Regular.woff2",
+    boldRound: "KosugiMaru-Bold.woff2",
+} as const;
+
+const roundLocalNames = ["Kosugi Maru", "Yu Gothic UI", "Meiryo UI", "MS Gothic"];
+const squareLocalNames = ["Kosugi", "Yu Gothic UI", "Meiryo UI", "MS Gothic"];
+
+function fontFaceSource(localFile: string, fallbackFile: string, localNames: string[], basePath: string): string {
+    const locals = localNames.map(name => `local('${name}')`).join(", ");
+    return `url('${basePath}${localFile}') format('truetype'), url('${basePath}${fallbackFile}') format('woff2'), ${locals}`;
+}
+
+// BMLブラウザへ渡すフォントsource。BML文書側の基準パスは既定で ../dist/
+export function bmlFontSources(mode: FontAssignmentMode, basePath = "../dist/") {
+    const roundGothic = fontFaceSource(localFontFiles.round, fallbackFontFiles.round, roundLocalNames, basePath);
+    const boldRoundGothic = fontFaceSource(localFontFiles.boldRound, fallbackFontFiles.boldRound, roundLocalNames, basePath);
+    const squareGothic = mode === "shared"
+        ? roundGothic
+        : fontFaceSource(localFontFiles.square, fallbackFontFiles.square, squareLocalNames, basePath);
+    return { roundGothic, boldRoundGothic, squareGothic } as const;
+}
+
+// 字幕等、メインドキュメント側で使う@font-face定義。基準パスは既定で dist/
+export function localFontFaceCss(basePath = "dist/"): string {
+    const face = (family: string, weight: number, localFile: string, fallbackFile: string, localNames: string[]) =>
+        `@font-face { font-family: '${family}'; font-weight: ${weight}; font-style: normal; font-display: swap; src: ${fontFaceSource(localFile, fallbackFile, localNames, basePath)}; }`;
+    return [
+        face(localFontFamilies.square, 400, localFontFiles.square, fallbackFontFiles.square, squareLocalNames),
+        face(localFontFamilies.round, 400, localFontFiles.round, fallbackFontFiles.round, roundLocalNames),
+        face(localFontFamilies.round, 700, localFontFiles.boldRound, fallbackFontFiles.boldRound, roundLocalNames),
+    ].join("\n");
+}
+
+const roundGothicStack = `'${localFontFamilies.round}', 'Kosugi Maru', 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif`;
+const squareGothicStack = `'${localFontFamilies.square}', Kosugi, 'Yu Gothic UI', 'Meiryo UI', Meiryo, sans-serif`;
 
 export const fontStacks = {
     roundGothic: roundGothicStack,
     boldRoundGothic: roundGothicStack,
     squareGothic: squareGothicStack,
     serif: roundGothicStack,
-    monospace: "Kosugi, 'Yu Gothic UI', 'Meiryo UI', Meiryo, monospace",
+    monospace: `'${localFontFamilies.square}', Kosugi, 'Yu Gothic UI', 'Meiryo UI', Meiryo, monospace`,
 } as const;
 
 export function fontStacksForMode(mode: FontAssignmentMode) {
@@ -212,7 +261,7 @@ export function fontStacksForMode(mode: FontAssignmentMode) {
             boldRoundGothic: roundGothicStack,
             squareGothic: roundGothicStack,
             serif: roundGothicStack,
-            monospace: "'Kosugi Maru', 'Yu Gothic UI', 'Meiryo UI', Meiryo, monospace",
+            monospace: `'${localFontFamilies.round}', 'Kosugi Maru', 'Yu Gothic UI', 'Meiryo UI', Meiryo, monospace`,
         } as const;
     }
     return fontStacks;
