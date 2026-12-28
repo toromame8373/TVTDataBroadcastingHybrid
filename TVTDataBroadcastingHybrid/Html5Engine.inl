@@ -4373,6 +4373,97 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
     {
         sendJson({ { "type", "reservations" }, { "reservations", this->ReservationsJson() } });
     }
+    else if (method == "GET" && path == "/companion/recordings/thumbnail")
+    {
+        // 録画サムネイル。認証はrecordingsと同じ共通チェックを通る。
+        // RecordingDirectory直下の同名画像 (.thumb付き含む) だけを返し、
+        // パストラバーサルはファイル名検証と正規化後プレフィックス確認で防ぐ。
+        auto name = queryParam("name");
+        auto directory = TrimWideSetting(this->GetIniItem(L"RecordingDirectory", L""));
+        bool validName = !name.empty() && name.size() <= 255
+            && name.find('/') == std::string::npos
+            && name.find('\\') == std::string::npos
+            && name.find(':') == std::string::npos
+            && name != "." && name != ".."
+            && std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= 0x20; });
+        std::string image;
+        std::string contentType;
+        if (validName && !directory.empty())
+        {
+            auto wideName = utf8StrToWString(name.c_str());
+            auto stem = std::filesystem::path(wideName).stem().wstring();
+            std::vector<std::wstring> candidates;
+            for (auto&& base : { stem, wideName })
+            {
+                for (const wchar_t* suffix : { L".thumb.jpg", L".thumb.png", L".thumb.webp",
+                        L".jpg", L".png", L".webp" })
+                {
+                    auto candidate = base + suffix;
+                    if (std::find(candidates.begin(), candidates.end(), candidate) == candidates.end())
+                    {
+                        candidates.push_back(candidate);
+                    }
+                }
+            }
+            std::error_code ec;
+            auto canonicalDirectory = std::filesystem::weakly_canonical(
+                std::filesystem::path(directory), ec);
+            auto lowerWide = [](std::wstring value) {
+                for (auto& c : value)
+                {
+                    c = (WCHAR)std::towlower(c);
+                }
+                return value;
+            };
+            auto directoryPrefix = lowerWide(canonicalDirectory.wstring());
+            if (!directoryPrefix.empty() && directoryPrefix.back() != L'\\')
+            {
+                directoryPrefix += L'\\';
+            }
+            for (auto&& candidate : candidates)
+            {
+                ec.clear();
+                auto fullPath = std::filesystem::weakly_canonical(
+                    std::filesystem::path(directory) / candidate, ec);
+                if (ec || lowerWide(fullPath.wstring()).rfind(directoryPrefix, 0) != 0
+                    || !std::filesystem::is_regular_file(fullPath, ec))
+                {
+                    continue;
+                }
+                auto size = std::filesystem::file_size(fullPath, ec);
+                if (ec || size == 0 || size > 16 * 1024 * 1024)
+                {
+                    continue;
+                }
+                std::ifstream ifs(fullPath, std::ios::binary);
+                if (!ifs)
+                {
+                    continue;
+                }
+                image.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+                if (image.empty() || image.size() > 16 * 1024 * 1024)
+                {
+                    image.clear();
+                    continue;
+                }
+                auto extension = lowerWide(fullPath.extension().wstring());
+                contentType = extension == L".png" ? "image/png"
+                    : extension == L".webp" ? "image/webp" : "image/jpeg";
+                break;
+            }
+        }
+        if (image.empty())
+        {
+            sendJsonStatus("404 Not Found", { { "ok", false }, { "error", "thumbnail not found" } });
+        }
+        else
+        {
+            SendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: " + contentType
+                + "\r\nContent-Length: " + std::to_string(image.size())
+                + "\r\nConnection: close\r\n\r\n");
+            SendAll(client, image);
+        }
+    }
     else if (method == "GET" && path == "/companion/recordings")
     {
         auto data = this->RecordingsJson();
