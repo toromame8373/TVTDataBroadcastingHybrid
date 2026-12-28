@@ -1,7 +1,13 @@
 import { SVGProvider, SVGProviderOption } from "aribb24.js";
 import { playRomSound } from "web-bml";
 import { VideoPlayer } from "./video_player";
-import { fontStacks } from "./receiver_features";
+import {
+    fontStacks,
+    resolveAccessibilitySettings,
+    resolveCaptionSettings,
+    type AccessibilitySettings,
+    type CaptionSettings,
+} from "./receiver_features";
 
 // 別途PESを受け取って字幕を描画する
 export class CaptionPlayer extends VideoPlayer {
@@ -20,6 +26,46 @@ export class CaptionPlayer extends VideoPlayer {
     }
 
     public setSource(_source: string): void {
+    }
+
+    // 字幕言語・音声モード。PES字幕の言語選択は描画ライブラリ側に
+    // 選択の口が無いため、現時点では設定の保持まで。TTML字幕側では
+    // selectCaptionCuesで実際に言語選択する。
+    private captionSettings: CaptionSettings = resolveCaptionSettings({});
+    private accessibilitySettings: AccessibilitySettings = resolveAccessibilitySettings({});
+
+    public setCaptionSettings(settings: Partial<CaptionSettings> & Record<string, unknown>): void {
+        this.captionSettings = resolveCaptionSettings({
+            language: settings.language ?? settings.captionLanguage ?? this.captionSettings.language,
+            audioMode: settings.audioMode ?? settings.captionAudioMode ?? this.captionSettings.audioMode,
+        });
+    }
+
+    public getCaptionSettings(): CaptionSettings {
+        return { ...this.captionSettings };
+    }
+
+    public setAccessibilitySettings(
+        settings: Partial<AccessibilitySettings> & Record<string, unknown>,
+    ): void {
+        this.accessibilitySettings = resolveAccessibilitySettings({
+            captionScale: settings.captionScale ?? settings.accessibilityCaptionScale
+                ?? this.accessibilitySettings.captionScale,
+            highContrast: settings.highContrast ?? settings.accessibilityHighContrast
+                ?? this.accessibilitySettings.highContrast,
+            audioGuide: settings.audioGuide ?? this.accessibilitySettings.audioGuide,
+        });
+        const scale = this.accessibilitySettings.captionScale / 100;
+        // SVGのtransformは描画側が上書きするため、コンテナ側で拡大する
+        (this.container.style as any).zoom = scale === 1 ? "" : String(scale);
+        this.container.style.background = this.accessibilitySettings.highContrast ? "#000" : "";
+        this.container.style.filter = this.accessibilitySettings.highContrast
+            ? "contrast(1.2) saturate(1.2)"
+            : "";
+    }
+
+    public getAccessibilitySettings(): AccessibilitySettings {
+        return { ...this.accessibilitySettings };
     }
 
     pes: Uint8Array | undefined;

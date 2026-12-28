@@ -3,7 +3,7 @@ import { BMLBrowser, BMLBrowserFontFace, EPG, Indicator, IP, InputApplication, I
 import { decodeTS } from "web-bml/ts";
 import { CaptionPlayer } from "./caption_player";
 import { AITControlledAppHost, Html5AIT, Html5Application } from "./ait_controlled_app";
-import { bmlFontSources, extractCastNames, fontStacksForMode, localFontFaceCss, makeReservation, normalizeReservations, parseEventReference, programBadges, removeReservation, resolveFontAssignmentMode, sameReservationTarget, upsertReservation, type ProgramDetailSummary, type Reservation } from "./receiver_features";
+import { accessibilityCss, bmlFontSources, buildEpgUserAgent, convertAribGaiji, extractCastNames, followReservationChanges, fontStacksForMode, localFontFaceCss, makeReservation, normalizeReservations, parseEventReference, parseSdttSection, programBadges, removeReservation, resolveAccessibilitySettings, resolveCaptionSettings, resolveFontAssignmentMode, sameReservationTarget, SdttNoticeDeduper, speakText, upsertReservation, type AccessibilitySettings, type CaptionSettings, type FollowableProgram, type ProgramDetailSummary, type Reservation } from "./receiver_features";
 
 declare global {
     interface Window {
@@ -87,7 +87,9 @@ const contentElement = browserElement.querySelector(".data-broadcasting-browser-
 // FontAssignmentMode設定 (起動URLのfontAssignment) で割り当てを切り替える
 // split: 丸ゴシック系と角ゴシック系を使い分ける (既定)
 // shared: 丸ゴシック系の1書体を共通で使う (太字のウェイトは保持する)
-const fontAssignmentMode = resolveFontAssignmentMode(params.get("fontAssignment"));
+// pair: 角は別、丸と太丸は丸ファイル共用
+const fontAssignmentMode = resolveFontAssignmentMode(
+    params.get("fontAssignmentMode") ?? params.get("fontAssignment"));
 const activeFontStacks = fontStacksForMode(fontAssignmentMode);
 // resources/dist/ に置いたローカルフォント (local-square.ttf / local-round.ttf /
 // local-bold-round.ttf) があれば優先し、無ければ従来のwoff2・システムフォントへ落ちる
@@ -97,10 +99,60 @@ const boldRoundGothic: BMLBrowserFontFace = { source: fontSources.boldRoundGothi
 const squareGothic: BMLBrowserFontFace = { source: fontSources.squareGothic };
 // 字幕などメインドキュメント側でも同じローカルフォントを使えるよう@font-faceを登録する
 const localFontStyle = document.createElement("style");
-localFontStyle.textContent = localFontFaceCss();
+localFontStyle.textContent = localFontFaceCss("dist/", fontAssignmentMode);
 document.head.append(localFontStyle);
 const ccContainer = browserElement.querySelector(".arib-video-cc-container") as HTMLElement;
+ccContainer.classList.add("arib-caption-overlay");
+ccContainer.setAttribute("data-caption-overlay", "");
 const player = new CaptionPlayer(document.createElement("video"), ccContainer, activeFontStacks.roundGothic);
+
+let captionSettings: CaptionSettings = resolveCaptionSettings({
+    language: params.get("captionLanguage"),
+    audioMode: params.get("captionAudioMode"),
+});
+let accessibilitySettings: AccessibilitySettings = resolveAccessibilitySettings({
+    captionScale: params.get("accessibilityCaptionScale"),
+    highContrast: params.get("accessibilityHighContrast"),
+    audioGuide: params.get("audioGuide"),
+});
+let epgUserAgent = buildEpgUserAgent({
+    override: params.get("epgUserAgent"),
+    makerId: params.get("makerId"),
+    modelName: params.get("modelName"),
+    browserVersion: params.get("browserVersion"),
+});
+const accessibilityStyle = document.createElement("style");
+document.head.append(accessibilityStyle);
+
+function applyReceiverSettings(input: Record<string, unknown>) {
+    if (input.captionLanguage != null || input.captionAudioMode != null) {
+        captionSettings = resolveCaptionSettings({
+            language: input.captionLanguage ?? captionSettings.language,
+            audioMode: input.captionAudioMode ?? captionSettings.audioMode,
+        });
+        player.setCaptionSettings(captionSettings);
+    }
+    if (input.accessibilityCaptionScale != null
+        || input.accessibilityHighContrast != null || input.audioGuide != null) {
+        accessibilitySettings = resolveAccessibilitySettings({
+            captionScale: input.accessibilityCaptionScale ?? accessibilitySettings.captionScale,
+            highContrast: input.accessibilityHighContrast ?? accessibilitySettings.highContrast,
+            audioGuide: input.audioGuide ?? accessibilitySettings.audioGuide,
+        });
+        player.setAccessibilitySettings(accessibilitySettings);
+        accessibilityStyle.textContent = accessibilityCss(accessibilitySettings);
+    }
+    if (typeof input.epgUserAgent === "string" && input.epgUserAgent.trim() !== "") {
+        epgUserAgent = input.epgUserAgent.trim();
+    }
+}
+applyReceiverSettings({
+    captionLanguage: captionSettings.language,
+    captionAudioMode: captionSettings.audioMode,
+    accessibilityCaptionScale: accessibilitySettings.captionScale,
+    accessibilityHighContrast: accessibilitySettings.highContrast,
+    audioGuide: accessibilitySettings.audioGuide,
+});
 // リモコン
 const remoteControl = new StatusBarIndicator(browserElement.querySelector(".remote-control-receiving-status")!, browserElement.querySelector(".remote-control-networking-status")!);
 
@@ -117,6 +169,8 @@ const ccStatusAnimation = ccStatus.animate([{ visibility: "hidden", offset: 1 }]
 // チャンネルバナー／番組案内カードのオーバーレイ。
 // 選局時や番組表からの案内表示で使う。一定時間で自動的に消える。
 const infoOverlay = document.createElement("div");
+infoOverlay.className = "arib-info-overlay";
+infoOverlay.setAttribute("data-info-overlay", "");
 infoOverlay.style.cssText = [
     "position:fixed", "left:4%", "right:4%", "bottom:6%", "z-index:9999",
     "background:rgba(16,20,28,0.88)", "color:#fff", "border-radius:12px",
@@ -139,6 +193,9 @@ function showInfoOverlay(build: (root: HTMLElement) => void, timeoutMs: number) 
     hideInfoOverlay();
     build(infoOverlay);
     infoOverlay.style.display = "";
+    if (accessibilitySettings.audioGuide) {
+        speakText(convertAribGaiji(infoOverlay.textContent ?? ""), { interrupt: true });
+    }
     infoOverlay.style.pointerEvents = "auto";
     infoOverlayTimer = window.setTimeout(hideInfoOverlay, timeoutMs);
 }
@@ -834,6 +891,11 @@ type ToWebViewMessage = {
     type: "caption",
     enable: boolean,
     showIndicator: boolean,
+    captionLanguage?: string,
+    captionAudioMode?: string,
+    audioGuide?: boolean,
+    accessibilityCaptionScale?: number,
+    accessibilityHighContrast?: boolean,
 } | {
     type: "nvramRead",
     filename: string,
@@ -914,6 +976,21 @@ type ToWebViewMessage = {
     eventMask?: number,
     reservations?: Reservation[],
     deviceIdentifiers?: { [type: string]: string },
+    fontAssignmentMode?: string,
+    captionLanguage?: string,
+    captionAudioMode?: string,
+    audioGuide?: boolean,
+    accessibilityCaptionScale?: number,
+    accessibilityHighContrast?: boolean,
+    epgUserAgent?: string,
+    reservationFollowChanges?: boolean,
+    programs?: FollowableProgram[],
+} | {
+    // SDTT告知。sectionはセクションのバイト列 (数値配列)。
+    type: "sdttNotice",
+    section?: number[],
+    enabled?: boolean,
+    timeoutMs?: number,
 } | {
     type: "html5Stopped",
 } | {
@@ -943,6 +1020,8 @@ function fromBase64(input: string): Uint8Array<ArrayBuffer> {
         return Uint8Array.from(window.atob(input), c => c.charCodeAt(0));
     }
 }
+
+const sdttDeduper = new SdttNoticeDeduper();
 
 function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessage) => void) {
     if (!cProfile && data.type !== "key" && performance.now() >= remoteControlStatusTimeout) {
@@ -978,6 +1057,7 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         bmlBrowser.content.processKeyUp(data.keyCode);
         remoteControlStatusTimeout = performance.now() + remoteControlStatusTimeoutMillis;
     } else if (data.type === "caption") {
+        applyReceiverSettings(data as Record<string, unknown>);
         if (data.enable) {
             if (data.showIndicator) {
                 ccStatus.style.display = "";
@@ -1047,6 +1127,15 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         }
         if (data.deviceIdentifiers != null) {
             deviceIdentifiers = data.deviceIdentifiers;
+        }
+        applyReceiverSettings(data as Record<string, unknown>);
+        if (data.programs != null && data.reservationFollowChanges !== false) {
+            const followed = followReservationChanges(loadReservations(), data.programs, {
+                nowMs: Date.now(),
+            });
+            if (followed.changed) {
+                saveReservations(followed.reservations);
+            }
         }
         // 設定が後から来た場合もAUTOSTART判定をやり直す
         processBroadcastAIT();
@@ -1148,6 +1237,20 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
                 root.append(overlayLine(line, 24));
             }
         }, data.timeoutMs ?? 15000);
+    } else if (data.type === "sdttNotice") {
+        if (data.enabled !== false && data.section != null) {
+            const notice = parseSdttSection(data.section);
+            if (notice != null && sdttDeduper.shouldNotify(notice)) {
+                showInfoOverlay((root) => {
+                    root.append(overlayLine("ダウンロード告知を受信しました", 30, true));
+                    root.append(overlayLine(
+                        notice.updateKind === "common"
+                            ? "全受信機共通データの更新です"
+                            : "受信機ソフトウェア等の更新です",
+                        24));
+                }, data.timeoutMs ?? 10000);
+            }
+        }
     } else if (data.type === "hideInfoOverlay") {
         hideInfoOverlay();
     } else if (data.type === "launchOneSeg") {
@@ -1178,6 +1281,16 @@ function handleRPC(method: string, params: any): any {
             return eventMask;
         case "reservationList":
             return loadReservations();
+        case "getReceiverSettings":
+            return {
+                fontAssignmentMode,
+                captionLanguage: captionSettings.language,
+                captionAudioMode: captionSettings.audioMode,
+                audioGuide: accessibilitySettings.audioGuide,
+                accessibilityCaptionScale: accessibilitySettings.captionScale,
+                accessibilityHighContrast: accessibilitySettings.highContrast,
+                epgUserAgent,
+            };
         case "reservationReplace":
             saveReservations(normalizeReservations(params.reservations));
             return loadReservations();

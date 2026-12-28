@@ -9,13 +9,19 @@
 
 import { romsoundData } from "../../web-bml/dist/client/romsound_data.js";
 import {
+    accessibilityCss,
+    convertAribGaiji,
     html5FontCss,
     matchManagedUrl,
     normalizeEventMask,
     parseTtml,
     reservationConflicts,
     reservationStatus,
+    resolveAccessibilitySettings,
+    resolveCaptionSettings,
     resolveFontAssignmentMode,
+    selectCaptionCues,
+    speakText,
     sanitizeKeyCodes,
     ttmlCueAt,
     makeReservation,
@@ -69,6 +75,12 @@ type RuntimeConfig = {
     eventMask?: number,
     fontAssignmentMode?: string,
     fontBaseUrl?: string,
+    captionLanguage?: string,
+    captionAudioMode?: string,
+    audioGuide?: boolean,
+    accessibilityCaptionScale?: number,
+    accessibilityHighContrast?: boolean,
+    epgUserAgent?: string,
 };
 
 declare global {
@@ -88,6 +100,15 @@ declare global {
     if (config == null || window.__aribHtml5 != null) {
         return;
     }
+    const captionSettings = resolveCaptionSettings({
+        language: config.captionLanguage,
+        audioMode: config.captionAudioMode,
+    });
+    const accessibilitySettings = resolveAccessibilitySettings({
+        captionScale: config.accessibilityCaptionScale,
+        highContrast: config.accessibilityHighContrast,
+        audioGuide: config.audioGuide,
+    });
     const webview = (window as any).chrome?.webview;
     const log = (...args: any[]) => {
         if (config.debug) {
@@ -1212,9 +1233,12 @@ declare global {
         return null;
     }
     let captionOverlay: HTMLDivElement | null = null;
+    let lastSpokenCaption = "";
     function updateCaptionOverlay(state: VideoState) {
         if (captionOverlay == null) {
             captionOverlay = document.createElement("div");
+            captionOverlay.className = "arib-caption-overlay";
+            captionOverlay.setAttribute("data-caption-overlay", "");
             captionOverlay.style.cssText = "position:fixed;left:0;right:0;bottom:4%;text-align:center;z-index:2147483647;pointer-events:none;white-space:pre-line;font-size:32px;line-height:1.4;color:#fff;text-shadow:2px 2px 2px #000,-1px -1px 2px #000;";
             (document.body ?? document.documentElement).appendChild(captionOverlay);
         }
@@ -1224,8 +1248,13 @@ declare global {
                 return;
             }
             const cue = ttmlCueAt(state.captionCues, Date.now() - state.captionStartedAt);
-            captionOverlay!.textContent = cue?.text ?? "";
+            const text = cue == null ? "" : convertAribGaiji(cue.text);
+            captionOverlay!.textContent = text;
             captionOverlay!.style.display = cue == null ? "none" : "";
+            if (accessibilitySettings.audioGuide && text !== "" && text !== lastSpokenCaption) {
+                lastSpokenCaption = text;
+                speakText(text, { lang: captionSettings.language === "ja" ? "ja-JP" : captionSettings.language });
+            }
         };
         render();
         if (state.captionTimer != null) {
@@ -1272,7 +1301,7 @@ declare global {
                 state.captionCues = [];
                 if (/^https?:\/\//i.test(state.captionSrc)) {
                     fetch(state.captionSrc).then(r => r.ok ? r.text() : "").then(xml => {
-                        state.captionCues = parseTtml(xml);
+                        state.captionCues = selectCaptionCues(parseTtml(xml), captionSettings.language);
                         updateCaptionOverlay(state);
                     }).catch(() => { state.captionCues = []; });
                 }
@@ -1642,6 +1671,9 @@ declare global {
             config.fontBaseUrl ?? "https://tvtdatabroadcastinghybrid.invalid/dist/",
         );
         (document.head ?? document.documentElement).appendChild(fontStyle);
+        const accessibilityStyle = document.createElement("style");
+        accessibilityStyle.textContent = accessibilityCss(accessibilitySettings);
+        (document.head ?? document.documentElement).appendChild(accessibilityStyle);
         injectObjectStyle();
         reportViewport();
         // 背景は透過 (映像を重ねるため)
