@@ -86,7 +86,7 @@ Plugins/
 
 フォント（丸ゴシック等）が必要な場合は、BML の表示用に woff2 を `resources/dist/` に置いてください。
 
-手元の TTF フォントを使いたい場合は、`resources/dist/` に `local-square.ttf`（角ゴシック）、`local-round.ttf`（丸ゴシック）、`local-bold-round.ttf`（太丸ゴシック）の名前で置くだけで、BML 表示と字幕に優先して使われます。置いていない書体は従来の woff2 フォント、次にシステムフォントへ自動で落ちるため、3点すべてを揃える必要はありません。フォントファイル自体は同梱していません。
+手元の TTF フォントを使いたい場合は、`resources/dist/` に `local-square.ttf`（角ゴシック）、`local-round.ttf`（丸ゴシック）、`local-bold-round.ttf`（太丸ゴシック）の名前で置くだけで、BML 表示・字幕・HTML5 アプリに優先して使われます。HTML5 アプリ側では角／丸／太丸に加え、serif は丸ゴシック系、monospace は角ゴシック系へ寄せます。置いていない書体は従来の woff2 フォント、次にシステムフォントへ自動で落ちるため、3点すべてを揃える必要はありません。フォントファイル自体は同梱していません。
 
 ## 使い方
 
@@ -124,17 +124,24 @@ EnableHybridcast=1
 | `CompanionBindAddress` | 外部端末連携の待ち受けアドレス（既定 `127.0.0.1`） |
 | `CompanionToken` | 外部端末連携の認証トークン（ループバック以外では必須） |
 | `CompanionDiscovery` | 1で外部端末向けの発見応答を有効化 |
-| `CompanionAdvertiseAddress` | 発見応答で知らせるアドレス |
+| `CompanionAdvertiseAddress` | 発見応答で知らせるアドレス（未設定時は実アドレスを自動解決） |
+| `ProxyIgnoreCertificateErrors` | 1でBML通信プロキシの証明書検証を無効化（既定0=検証あり。自己署名等で必要な場合のみ） |
+| `Html5ServiceVersion` | User-Agentのサービス版数（未設定時は従来互換の値） |
+| `BmlUserAgent` / `AitUserAgent` | BML双方向通信／XML-AIT取得のUser-Agent上書き（空=既定の組み立て） |
+| `BmlAccept` / `AitAccept` | BML双方向通信／XML-AIT取得のAccept上書き（空=既定） |
+| `Db4kPendingTimeoutMs` | BS4Kファイル未受信時の待ち時間（既定5000ms、上限15000ms） |
+| `DeviceIdentifier` | 種別ごとの識別子フォールバック（例: `5:0123456789ab`。16進・先行ゼロ可。実カード優先） |
+| `CardID` | カードIDのフォールバック（実カードが読めた場合は実カード優先） |
 
 ### ハイブリッドキャストについて
 
-ハイブリッドキャストのアプリケーションは、放送局のサーバーと通信して提示されます。アプリケーションによっては、実機の受信機と同様に **B-CAS カードのカードID** を参照し、放送局のサーバーで契約状態などを確認します。本プラグインは、挿入されている B-CAS カードのカードIDを標準のスマートカード API で読み取り、受信機として `getIRDID(5)` / `getDeviceIdentifier(5)` で返します（実機と同じ動作です）。契約の確認は放送局側の仕組みに従います。
+ハイブリッドキャストのアプリケーションは、放送局のサーバーと通信して提示されます。アプリケーションによっては、実機の受信機と同様に **B-CAS カードのカードID** を参照し、放送局のサーバーで契約状態などを確認します。本プラグインは、挿入されているカードのIDを標準のスマートカード API で読み取り、受信機として `getIRDID(種別)` / `getDeviceIdentifier(種別)` で返します（種別はカードが報告する CA_system_id。実機と同じ動作です）。内蔵チップ型の識別子は PC/SC 経由では読めないため、その場合は `DeviceIdentifier` ini が代替になります。カードの挿抜は約2秒間隔で確認します。契約の確認は放送局側の仕組みに従います。
 
 ### 視聴・録画予約と外部端末連携
 
-HTML5アプリケーションからの視聴予約・録画予約（シリーズ予約含む）はプラグイン側に保存され、開始時刻になると選局し、録画予約ではTVTestの録画を開始します。予約はプラグインディレクトリの `reservations.json` に保存されます。
+HTML5アプリケーションからの視聴予約・録画予約（シリーズ予約含む）はプラグイン側に保存され、開始時刻になると選局し、録画予約ではTVTestの録画を開始します。予約はプラグインディレクトリの `reservations.json` に保存されます。シリーズ予約は実行後も次回放送を探す状態で残り、開始時刻が取れない単発予約は実行不能として扱います。長さ不明の録画は上限3時間で開始します。時間帯が重なる録画予約は競合として扱います。
 
-外部端末連携は既定で無効です。`CompanionPort` を設定すると、状態取得（`GET /companion/status`）、メッセージ送信（`POST /companion/message`）、WebSocket（`/companion/ws`、Ping/Pong対応）を受け付けます。メッセージは `{"type":"launch","url":"https://..."}`、`{"type":"tune",...}`、`{"type":"key","name":"VK_ENTER"}` のほか、任意の `type` をHTML5アプリケーションへ中継します。ループバック以外で待ち受ける場合は `CompanionToken` が必須で、`Authorization: Bearer <token>` または `X-Companion-Token` ヘッダーで認証します。
+外部端末連携は既定で無効です。`CompanionPort` を設定すると、状態取得（`GET /companion/status`）、メッセージ送信（`POST /companion/message`）、WebSocket（`/companion/ws`、Ping/Pong対応）、DIAL 形式の発見（SSDP 応答と NOTIFY、`GET /companion/description.xml` の `Application-URL`、`GET /apps`、`POST /apps/...` での起動）を受け付けます。description.xml と /apps 一覧はトークンなしで取得でき、それ以外はトークン認証の対象です。IPv6 アドレス指定は未対応で、指定時はエラーログを出して開始しません。メッセージは `{"type":"launch","url":"https://..."}`、`{"type":"tune",...}`、`{"type":"key","name":"VK_ENTER"}` のほか、任意の `type` をHTML5アプリケーションへ中継します。ループバック以外で待ち受ける場合は `CompanionToken` が必須で、`Authorization: Bearer <token>` または `X-Companion-Token` ヘッダーで認証します。
 
 ### BS4K
 
@@ -143,3 +150,15 @@ BS4K（新4K）のデータ放送を表示するには、MMT/TLV を扱える Bo
 ## ライセンス
 
 MIT License（[LICENSE](LICENSE)）。Copyright (c) 2022 otya ほかコントリビュータ。
+
+### 既定動作の変更点（監査修正）
+
+- BML通信プロキシの証明書検証が既定で有効になりました。自己署名・不正証明書のサーバーは `ProxyIgnoreCertificateErrors=1` がないと失敗します。
+- BML双方向通信とXML-AIT取得にUser-AgentとARIB系Acceptが付くようになりました。クエリ文字列も送られます。
+- User-Agentの既定値が変わりました。BS4Kの解像度フィールドは `4K,4K`、メーカーID既定は6桁16進の `000000`（短い値はゼロ埋め）、token/legacy形式の末尾フィールドは `0001;0001` です。User-Agentは用途（Hybridcast/BS4K）ごとに再設定されるため、切り替えと上書きが効きます。
+- 境界（managed URL）の判定が厳格になりました。パスはセグメント境界、ポートは一致必須、サブドメインは `*.example.jp` の明示表記のみ許可し、境界記述子が無いアプリは全権限ではなく境界外として扱います。SPA内遷移でも権限を再評価します。
+- `window.__aribHtml5` の config/rpc 公開をやめました（デバッグ時のキー送信のみ）。設定情報はページ側に残しません。
+- AUTOSTARTの手動終了後は同じAIT/URLで自動再起動しません。DESTROY/PRESENT/URL変更でも切り替わります。
+- BS4K字幕は基本的なARIB-TTML（p/span、begin/end/dur、テキスト）の描画に対応しました。ルビ・外字・レイアウト等の高度な指定は未対応です。
+- 保存ファイル（ストレージ・予約）はアトミックに書き、破損時は退避して警告します。証明書領域はキー名ではなく明示領域で分けます。「すべて削除」はHTML5ストレージ・予約・Greg・UDNも対象で、WebView2プロファイルは無効化時に削除します。
+- 拒否キー（`Html5RefusedKeys`）はアプリへ渡さないだけで、数字選局・dボタン復帰などの受信機側動作は行います。
