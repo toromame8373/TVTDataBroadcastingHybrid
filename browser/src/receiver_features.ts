@@ -854,3 +854,278 @@ export function buildChannelBanner(input: {
         signalLabel: input.signal?.label ?? "",
     };
 }
+
+// ---------------------------------------------------------------
+// 番組の付加情報バッジ・出演者抽出・おすすめ・おまかせ候補。
+// いずれも放送SI由来の情報と手元の履歴・予約だけから作る。
+// ---------------------------------------------------------------
+export type ProgramAudioSummary = {
+    componentType?: number | null,
+    flags?: number | null,
+    languageCode?: string,
+    text?: string,
+};
+
+export type ProgramDetailSummary = ProgramSummary & {
+    extendedText?: string,
+    freeCaMode?: number | null,
+    runningStatus?: number | null,
+    subtitleAvailable?: boolean,
+    videoCount?: number | null,
+    audio?: ProgramAudioSummary[],
+    eventGroupCount?: number | null,
+};
+
+const audioTypeLabels: Record<number, string> = {
+    1: "モノラル",
+    2: "主+副",
+    3: "ステレオ",
+    9: "5.1ch",
+};
+
+export function programBadges(program: ProgramDetailSummary): string[] {
+    const badges: string[] = [];
+    const add = (label: string) => {
+        if (label && !badges.includes(label)) {
+            badges.push(label);
+        }
+    };
+    if (program.subtitleAvailable) {
+        add("字幕");
+    }
+    const audio = program.audio ?? [];
+    if (audio.length > 1) {
+        add("マルチ音声");
+    }
+    for (const a of audio) {
+        if ((a.flags ?? 0) & 0x01) {
+            add("二ヶ国語");
+        }
+        add(audioTypeLabels[a.componentType ?? -1] ?? "");
+        if (a.text) {
+            add(a.text.slice(0, 16));
+        }
+    }
+    if ((program.videoCount ?? 0) > 1) {
+        add("マルチ映像");
+    }
+    if ((program.eventGroupCount ?? 0) > 0) {
+        add("関連番組");
+    }
+    if (program.freeCaMode === 0) {
+        add("無料");
+    } else if (program.freeCaMode === 1) {
+        add("有料");
+    }
+    return badges.slice(0, 8);
+}
+
+// 拡張テキストの見出し行 (【出演】等) から名前らしい部分を取り出す。
+export function extractCastNames(extendedText: unknown, limit = 12): string[] {
+    if (typeof extendedText !== "string" || extendedText.trim() === "") {
+        return [];
+    }
+    const names: string[] = [];
+    const lines = extendedText.split(/\r?\n/);
+    let inCast = false;
+    for (const rawLine of lines) {
+        const line = rawLine.trim();
+        const heading = /^【([^】]+)】\s*(.*)$/.exec(line);
+        if (heading) {
+            inCast = /出演|キャスト|ゲスト|声の出演|司会/.test(heading[1]);
+            if (inCast && heading[2]) {
+                for (const part of heading[2].split(/[、,・／/]/)) {
+                    const name = part.replace(/\(.*?\)|（.*?）/g, "").trim();
+                    if (name && name.length <= 24 && !names.includes(name)) {
+                        names.push(name);
+                    }
+                }
+            }
+            continue;
+        }
+        if (!inCast || line === "") {
+            continue;
+        }
+        for (const part of line.split(/[、,・／/]/)) {
+            const name = part.replace(/\(.*?\)|（.*?）/g, "").trim();
+            if (name && name.length <= 24 && !names.includes(name)) {
+                names.push(name);
+            }
+        }
+        if (names.length >= limit) {
+            break;
+        }
+    }
+    return names.slice(0, Math.max(1, limit));
+}
+
+export type Recommendation = {
+    program: ProgramDetailSummary,
+    score: number,
+    reasons: string[],
+};
+
+export type RecommendationInput = {
+    programs: ProgramDetailSummary[],
+    history?: ViewingHistoryEntry[],
+    reservedPrograms?: ProgramDetailSummary[],
+    nowMs: number,
+    limit?: number,
+};
+
+// 視聴履歴のサービス傾向と、予約済み番組のジャンル・題名傾向から
+// これから始まる番組をおすすめ順に並べる。外部データは使わない。
+export function recommendPrograms(input: RecommendationInput): Recommendation[] {
+    const limit = Math.max(1, Math.min(50, Math.floor(input.limit ?? 10)));
+    const serviceScore = new Map<string, number>();
+    for (const h of input.history ?? []) {
+        const key = `${h.originalNetworkId}.${h.transportStreamId}.${h.serviceId}`;
+        serviceScore.set(key, (serviceScore.get(key) ?? 0) + Math.min(10, h.watchCount));
+        if (h.serviceName) {
+            serviceScore.set(`name:${normalizeSearchText(h.serviceName)}`,
+                (serviceScore.get(`name:${normalizeSearchText(h.serviceName)}`) ?? 0) + Math.min(10, h.watchCount));
+        }
+    }
+    const genreScore = new Map<number, number>();
+    const reservedTitles = new Set<string>();
+    for (const p of input.reservedPrograms ?? []) {
+        if (p.genreLevel1 != null) {
+            genreScore.set(p.genreLevel1, (genreScore.get(p.genreLevel1) ?? 0) + 3);
+        }
+        reservedTitles.add(normalizeSearchText(p.title));
+    }
+    const results: Recommendation[] = [];
+    for (const program of input.programs) {
+        const endMs = program.startMs + program.durationSeconds * 1000;
+        if (endMs <= input.nowMs) {
+            continue;
+        }
+        if (reservedTitles.has(normalizeSearchText(program.title))
+            && program.startMs <= input.nowMs) {
+            continue;
+        }
+        let score = 0;
+        const reasons: string[] = [];
+        const byName = program.serviceName
+            ? serviceScore.get(`name:${normalizeSearchText(program.serviceName)}`) ?? 0
+            : 0;
+        if (byName > 0) {
+            score += Math.min(20, byName * 2);
+            reasons.push("よく見るサービス");
+        }
+        if (program.genreLevel1 != null && (genreScore.get(program.genreLevel1) ?? 0) > 0) {
+            score += Math.min(15, (genreScore.get(program.genreLevel1) ?? 0) * 2);
+            reasons.push(`予約傾向: ${genreInfo(program.genreLevel1).name}`);
+        }
+        if (score === 0) {
+            continue;
+        }
+        if (program.startMs <= input.nowMs) {
+            score += 5;
+            reasons.push("放送中");
+        } else if (program.startMs - input.nowMs <= 60 * 60 * 1000) {
+            score += 3;
+            reasons.push("まもなく開始");
+        }
+        if (score > 0) {
+            results.push({ program, score, reasons });
+        }
+    }
+    results.sort((a, b) => b.score - a.score || a.program.startMs - b.program.startMs);
+    return results.slice(0, limit);
+}
+
+export type AutoRecordRule = {
+    keywords: string[],
+    genreLevel1?: number | null,
+};
+
+// おまかせ候補: キーワード／ジャンル条件に合う未来の番組を拾う。
+// 実際に予約するかどうかは呼び出し側が決める (ここでは候補列挙のみ)。
+export function autoRecordCandidates(
+    programs: ProgramDetailSummary[],
+    rules: AutoRecordRule[],
+    nowMs: number,
+    limit = 20,
+): ProgramDetailSummary[] {
+    const seen = new Set<string>();
+    const results: ProgramDetailSummary[] = [];
+    for (const program of [...programs].sort((a, b) => a.startMs - b.startMs)) {
+        if (program.startMs + program.durationSeconds * 1000 <= nowMs) {
+            continue;
+        }
+        const key = `${program.startMs}:${normalizeSearchText(program.title)}`;
+        if (seen.has(key)) {
+            continue;
+        }
+        const haystack = normalizeSearchText(
+            `${program.title} ${program.text ?? ""} ${program.extendedText ?? ""}`);
+        const matched = rules.some((rule) => {
+            if (rule.genreLevel1 != null && program.genreLevel1 !== rule.genreLevel1) {
+                return false;
+            }
+            const keywords = rule.keywords.map(normalizeSearchText).filter((k) => k.length > 0);
+            return keywords.length === 0
+                ? rule.genreLevel1 != null
+                : keywords.every((k) => haystack.includes(k));
+        });
+        if (matched) {
+            seen.add(key);
+            results.push(program);
+            if (results.length >= Math.max(1, Math.min(100, limit))) {
+                break;
+            }
+        }
+    }
+    return results;
+}
+
+export type RecordingEntry = {
+    fileName: string,
+    sizeBytes: number,
+    modifiedMs: number,
+    pinned?: boolean,
+};
+
+// 残量がしきい値を下回ったときに消す候補 (古い順、ピン留め除外)。
+// 実際の削除は行わない。候補の提示だけに使う。
+export function recordingCleanupCandidates(
+    recordings: RecordingEntry[],
+    freeBytes: number,
+    thresholdBytes: number,
+): RecordingEntry[] {
+    if (!Number.isFinite(freeBytes) || !Number.isFinite(thresholdBytes)
+        || freeBytes >= thresholdBytes) {
+        return [];
+    }
+    let needed = thresholdBytes - freeBytes;
+    const candidates: RecordingEntry[] = [];
+    for (const rec of [...recordings].sort((a, b) => a.modifiedMs - b.modifiedMs)) {
+        if (needed <= 0) {
+            break;
+        }
+        if (rec.pinned) {
+            continue;
+        }
+        candidates.push(rec);
+        needed -= Math.max(0, rec.sizeBytes);
+    }
+    return candidates;
+}
+
+export function sortRecordings(
+    recordings: RecordingEntry[],
+    order: "newest" | "oldest" | "largest" | "name" = "newest",
+): RecordingEntry[] {
+    const list = [...recordings];
+    switch (order) {
+        case "oldest":
+            return list.sort((a, b) => a.modifiedMs - b.modifiedMs);
+        case "largest":
+            return list.sort((a, b) => b.sizeBytes - a.sizeBytes);
+        case "name":
+            return list.sort((a, b) => a.fileName.localeCompare(b.fileName, "ja"));
+        default:
+            return list.sort((a, b) => b.modifiedMs - a.modifiedMs);
+    }
+}

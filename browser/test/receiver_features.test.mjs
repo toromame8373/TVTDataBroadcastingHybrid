@@ -35,6 +35,12 @@ import {
     parseStreamingLinkTemplates,
     buildStreamingLinks,
     buildChannelBanner,
+    programBadges,
+    extractCastNames,
+    recommendPrograms,
+    autoRecordCandidates,
+    recordingCleanupCandidates,
+    sortRecordings,
 } from "../src/receiver_features.ts";
 
 const defaults = { originalNetworkId: 0x7fe0, transportStreamId: 0x7fe0, serviceId: 0x0400, eventId: null, seriesId: null };
@@ -259,4 +265,75 @@ test("channel banner model carries genre, time range and progress", () => {
     assert.equal(banner.progressPercent, 50);
     assert.equal(banner.signalLabel, "良好");
     assert.match(banner.timeRange, /^\d{2}:\d{2}–\d{2}:\d{2}$/);
+});
+
+test("program badges cover caption, audio, multi and related", () => {
+    const badges = programBadges({
+        title: "x", startMs: 0, durationSeconds: 60,
+        subtitleAvailable: true, videoCount: 2, eventGroupCount: 1, freeCaMode: 0,
+        audio: [
+            { componentType: 9, flags: 0x03 },
+            { componentType: 3, flags: 0x01 },
+        ],
+    });
+    for (const label of ["字幕", "マルチ音声", "5.1ch", "二ヶ国語", "ステレオ", "マルチ映像", "関連番組", "無料"]) {
+        assert.ok(badges.includes(label), label);
+    }
+});
+
+test("cast names come from extended text headings", () => {
+    const names = extractCastNames("あらすじ\n【出演】山田太郎、佐藤花子（司会）\n【スタッフ】演出：鈴木");
+    assert.deepEqual(names, ["山田太郎", "佐藤花子"]);
+    assert.deepEqual(extractCastNames(undefined), []);
+});
+
+test("recommendations use history services and reserved genres", () => {
+    const now = 1_000_000;
+    const programs = [
+        { title: "ドラマA", serviceName: "局1", genreLevel1: 3, startMs: now - 1000, durationSeconds: 3600 },
+        { title: "ニュース", serviceName: "局2", genreLevel1: 0, startMs: now - 1000, durationSeconds: 3600 },
+        { title: "終わった番組", serviceName: "局1", genreLevel1: 3, startMs: now - 7200_000, durationSeconds: 3600 },
+    ];
+    const history = [{
+        originalNetworkId: 1, transportStreamId: 2, serviceId: 3,
+        serviceName: "局1", channelName: "", lastWatchedMs: now, watchCount: 5,
+    }];
+    const reserved = [{ title: "予約ドラマ", genreLevel1: 3, startMs: now + 86400_000, durationSeconds: 3600 }];
+    const result = recommendPrograms({ programs, history, reservedPrograms: reserved, nowMs: now });
+    assert.equal(result.length, 1);
+    assert.equal(result[0].program.title, "ドラマA");
+    assert.ok(result[0].reasons.length >= 2);
+});
+
+test("auto record candidates match keywords and genre only in future", () => {
+    const now = 1_000_000;
+    const programs = [
+        { title: "サッカー中継", genreLevel1: 1, startMs: now + 3600_000, durationSeconds: 7200 },
+        { title: "サッカー再放送", genreLevel1: 1, startMs: now - 7200_000, durationSeconds: 3600 },
+        { title: "料理番組", genreLevel1: 10, startMs: now + 3600_000, durationSeconds: 1800 },
+    ];
+    assert.deepEqual(
+        autoRecordCandidates(programs, [{ keywords: ["さっかー"] }], now).map((p) => p.title),
+        ["サッカー中継"],
+    );
+    assert.deepEqual(
+        autoRecordCandidates(programs, [{ keywords: [], genreLevel1: 10 }], now).map((p) => p.title),
+        ["料理番組"],
+    );
+});
+
+test("recording cleanup candidates are oldest first and skip pinned", () => {
+    const recordings = [
+        { fileName: "new.ts", sizeBytes: 10, modifiedMs: 300 },
+        { fileName: "old.ts", sizeBytes: 10, modifiedMs: 100 },
+        { fileName: "keep.ts", sizeBytes: 10, modifiedMs: 50, pinned: true },
+        { fileName: "mid.ts", sizeBytes: 10, modifiedMs: 200 },
+    ];
+    assert.deepEqual(recordingCleanupCandidates(recordings, 100, 50), []);
+    assert.deepEqual(
+        recordingCleanupCandidates(recordings, 35, 50).map((r) => r.fileName),
+        ["old.ts", "mid.ts"],
+    );
+    assert.deepEqual(sortRecordings(recordings).map((r) => r.fileName),
+        ["new.ts", "mid.ts", "old.ts", "keep.ts"]);
 });
