@@ -285,9 +285,9 @@ function saveReservations(list: Reservation[]) {
 }
 function reservationDefaults() {
     return {
-        originalNetworkId: currentServiceIds.originalNetworkId ?? networkId ?? null,
-        transportStreamId: currentServiceIds.transportStreamId ?? null,
-        serviceId: currentServiceIds.serviceId ?? serviceId ?? null,
+        originalNetworkId: currentServiceIds.originalNetworkId ?? networkId ?? undefined,
+        transportStreamId: currentServiceIds.transportStreamId ?? undefined,
+        serviceId: currentServiceIds.serviceId ?? serviceId ?? undefined,
         eventId: null,
         seriesId: null,
     };
@@ -752,6 +752,7 @@ type FromWebViewMessage = {
     fullscreen: boolean,
 } | ({
     type: "launchHtml5",
+    autoStart: boolean,
 } & ReturnType<typeof aitToMessage>) | {
     type: "killHtml5",
     reason: string,
