@@ -146,6 +146,10 @@ EnableHybridcast=1
 | `AccessibilityCaptionScale` | 字幕の拡大率％（既定100、50〜200） |
 | `AccessibilityHighContrast` | 1で字幕・案内表示を高コントラスト化（既定0） |
 | `SdttNotice` | 1（既定）で放送波ダウンロード通知（SDTT）受信時に通知表示（ダウンロードは実行しません。0で無効） |
+| `RecordingBackend` | 録画予約の渡し先。`edcb`（既定、EDCBへ渡してチューナー管理・録画実行はEDCB側）／`internal`（従来どおり開始時刻にTVTest録画を開始） |
+| `EdcbHost` / `EdcbPort` | EDCB（EpgTimerSrv）の接続先（既定 `127.0.0.1` / `4510`）。EDCB側でネットワーク接続許可とアクセス制御の許可が必要です |
+| `EdcbTimeoutMs` | EDCB接続・応答のタイムアウト（既定15000ms、1000〜120000ms） |
+| `EdcbFallbackToInternal` | 1で、EDCBへ渡せないまま開始時刻になった録画予約を内部録画で代替（既定0=切り替えず失敗としてログに残す） |
 
 ### ハイブリッドキャストについて
 
@@ -153,7 +157,11 @@ EnableHybridcast=1
 
 ### 視聴・録画予約と外部端末連携
 
-HTML5アプリケーションからの視聴予約・録画予約（シリーズ予約含む）はプラグイン側に保存され、開始時刻になると選局し、録画予約ではTVTestの録画を開始します。予約はプラグインディレクトリの `reservations.json` に保存されます。シリーズ予約は実行後も次回放送を探す状態で残り、開始時刻が取れない単発予約は実行不能として扱います。長さ不明の録画は上限3時間で開始します。時間帯が重なる録画予約は競合として扱います。
+HTML5アプリケーションからの視聴予約・録画予約（シリーズ予約含む）と、外部端末連携の時刻指定録画予約はプラグイン側に保存されます。視聴予約は開始時刻になると選局します。録画予約は既定（`RecordingBackend=edcb`）で、開始を待たず確定した時点でEDCB（EpgTimerSrv）へ渡し、チューナー管理と録画実行はEDCB側のバックグラウンドに任せます。TVTest側では録画のために選局も録画開始もしません。シリーズ録画予約は次回放送が確定するたびにその回をEDCBへ渡し、渡し済みの回は二重登録しません。EDCB側の既定予約設定（録画フォルダ・マージン等）がそのまま使われます。
+
+EDCBへ渡せなかった録画予約は、勝手に内部録画へ切り替えず、予約一覧に `[EDCB失敗]` と表示され、理由がログと予約一覧API（`edcbStatus` / `edcbError`）に残ります。開始が近づくまでは間隔を空けて再試行します。`EdcbFallbackToInternal=1` を明示した場合だけ、渡せないまま開始時刻になった予約を内部録画で代替します。`RecordingBackend=internal` の場合は従来どおり開始時刻に選局してTVTestの録画を開始します。渡した後に開始・長さが変わった予約は二重登録を避けて自動では渡し直さず、予約一覧に `[EDCB要確認]` と表示します（EDCB側は旧時刻のままです）。
+
+予約はプラグインディレクトリの `reservations.json` に保存されます。シリーズ予約は実行後も次回放送を探す状態で残り、開始時刻が取れない単発予約は実行不能として扱います。長さ不明の録画は上限3時間として扱います。時間帯が重なる録画予約は競合として扱います。なお、EDCBへ渡す処理はプラグイン有効時に動くため、予約登録後にプラグインを無効化したまま開始時刻を迎えた場合は渡されません。一度EDCBへ渡した後は、TVTestを閉じてもEDCB側で録画されます。
 
 外部端末連携は既定で無効です。`CompanionPort` を設定すると、状態取得（`GET /companion/status`）、メッセージ送信（`POST /companion/message`）、WebSocket（`/companion/ws`、Ping/Pong対応）、DIAL 形式の発見（SSDP 応答と NOTIFY、`GET /companion/description.xml` の `Application-URL`、`GET /apps`、`POST /apps/...` での起動）を受け付けます。description.xml と /apps 一覧はトークンなしで取得でき、それ以外はトークン認証の対象です。IPv6 アドレス指定は未対応で、指定時はエラーログを出して開始しません。メッセージは `{"type":"launch","url":"https://..."}`、`{"type":"tune",...}`、`{"type":"key","name":"VK_ENTER"}` のほか、任意の `type` をHTML5アプリケーションへ中継します。ループバック以外で待ち受ける場合は `CompanionToken` が必須で、`Authorization: Bearer <token>` または `X-Companion-Token` ヘッダーで認証します。
 
@@ -179,11 +187,11 @@ HTML5アプリケーションからの視聴予約・録画予約（シリーズ
 | `GET /companion/history` | 視聴履歴 |
 | `GET /companion/search?q=キーワード&genre=ジャンル番号` | 現在サービスのEPG検索（`genre` は大分類0〜15、省略可。拡張テキストも検索対象） |
 | `GET /companion/recommendations` | おすすめ番組（視聴履歴・予約傾向から生成、現在サービス分） |
-| `GET /companion/reservations` | 視聴・録画予約の一覧（番組名が引ける場合は付与） |
+| `GET /companion/reservations` | 視聴・録画予約の一覧（番組名が引ける場合は付与。録画予約には `recordingBackend` と `edcbStatus`（`pending` / `dispatched` / `failed` / `stale` / `awaiting-next`）・`edcbError` を付与） |
 | `GET /companion/recordings` | 録画ファイル一覧・空き容量・削除候補（`RecordingDirectory` 設定時） |
 | `GET /companion/favorites` | TVTestのお気に入りチャンネル一覧 |
 | `GET /companion/recordings/thumbnail?name=ファイル名` | 録画と同名のサムネイル画像（`.thumb.jpg` 等。無ければ404） |
-| `POST /companion/reservations/timed` | 時刻指定予約の登録（番組に紐付かない視聴・録画予約） |
+| `POST /companion/reservations/timed` | 時刻指定予約の登録（番組に紐付かない視聴・録画予約。録画は既定でEDCBへ渡され、応答に `recordingBackend` を含む） |
 
 番組情報と信号状態はプラグイン有効化中のタイマーで更新されるスナップショットです（映像解像度・音声情報・録画状態・EPG取得状況・字幕／音声ストリーム有無・局ロゴ利用可否も含みます）。EPGキャッシュは選局時と60秒ごとに更新します。番組情報には拡張テキスト・音声／映像構成・関連番組（イベントグループ）・無料／有料区分も含まれます。
 
