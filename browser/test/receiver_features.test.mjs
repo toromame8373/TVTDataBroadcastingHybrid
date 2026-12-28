@@ -653,3 +653,41 @@ test("recording backend defaults to edcb and dispatch state survives normalizati
     assert.equal(edcbDispatchDecision(awaiting, "edcb", start - 1000), "awaiting-next");
     assert.equal(edcbDispatchDecision(rec, "edcb", start + 1800_000), "expired");
 });
+
+test("notice messages normalize, dedupe, prune and track read state", async () => {
+    const {
+        normalizeNoticeMessage, normalizeNoticeMessages, upsertNoticeMessage,
+        markNoticeMessagesRead, unreadNoticeCount, shouldAutoDisplayNotice,
+        noticeListLines, resolveNoticeKind,
+    } = await import("../src/receiver_features.ts");
+    const now = Date.parse("2027-01-15T12:00:00+09:00");
+    assert.equal(resolveNoticeKind("csboard"), "cs-board");
+    assert.equal(resolveNoticeKind("receiver-message"), "receiver");
+    assert.equal(resolveNoticeKind("bogus"), null);
+    assert.equal(normalizeNoticeMessage({ kind: "cs-board" }, now), null);
+    const notice = normalizeNoticeMessage(
+        { kind: "cs-board", title: "お知らせ", body: "本文", receivedAtUnixMillis: now }, now);
+    assert.equal(notice.read, false);
+    assert.equal(notice.displayMode, "auto");
+    assert.equal(shouldAutoDisplayNotice(notice), true);
+    assert.equal(shouldAutoDisplayNotice(notice, { autoDisplay: false }), false);
+    assert.equal(shouldAutoDisplayNotice({ ...notice, displayMode: "manual" }), false);
+    const added = upsertNoticeMessage([], notice, { nowMs: now });
+    assert.equal(added.added, true);
+    const dup = upsertNoticeMessage(markNoticeMessagesRead(added.list), notice, { nowMs: now });
+    assert.equal(dup.added, false);
+    assert.equal(unreadNoticeCount(dup.list), 0);
+    const old = normalizeNoticeMessage(
+        { kind: "receiver", title: "旧", receivedAtUnixMillis: now - 31 * 24 * 3600_000 }, now);
+    const pruned = upsertNoticeMessage(dup.list, old, { nowMs: now, retentionDays: 30 });
+    assert.equal(pruned.list.some((n) => n.id === old.id), false);
+    const mail = normalizeNoticeMessage(
+        { kind: "broadcast-mail", body: "メール本文", receivedAtUnixMillis: now }, now);
+    assert.equal(mail.title, "放送メール");
+    const list = normalizeNoticeMessages([notice, notice, mail, { kind: "x" }], now);
+    assert.equal(list.length, 2);
+    assert.equal(unreadNoticeCount(list, "cs-board"), 1);
+    const lines = noticeListLines(list);
+    assert.match(lines[0], /\[未読\] \[(CSボード|放送メール)\]/);
+    assert.equal(unreadNoticeCount(markNoticeMessagesRead(list, [notice.id])), 1);
+});

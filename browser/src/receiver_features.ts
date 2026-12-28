@@ -2016,3 +2016,174 @@ export function speakText(text: string, options: SpeakTextOptions = {}): boolean
     synth.speak(utterance);
     return true;
 }
+
+// ---------------------------------------------------------------
+// CSボード／受信機メッセージ／放送メール (お知らせ) の保持モデル。
+// 本文はカード/CAS側で処理された結果を外部から受け取る前提で、
+// ここでは種別分け・重複抑止・既読・保持期限だけを扱う。
+// ---------------------------------------------------------------
+export type NoticeKind = "cs-board" | "receiver" | "broadcast-mail";
+// auto=受信時に自動表示、manual=一覧を開いたときだけ表示
+export type NoticeDisplayMode = "auto" | "manual";
+
+export type NoticeMessage = {
+    id: string,
+    kind: NoticeKind,
+    title: string,
+    body: string,
+    receivedAtUnixMillis: number,
+    read: boolean,
+    displayMode: NoticeDisplayMode,
+    // 送信元名 (放送局名等。任意)
+    source?: string,
+};
+
+export const NOTICE_KIND_LABELS: Record<NoticeKind, string> = {
+    "cs-board": "CSボード",
+    "receiver": "受信機メッセージ",
+    "broadcast-mail": "放送メール",
+};
+export const NOTICE_DEFAULT_LIMIT = 100;
+export const NOTICE_DEFAULT_RETENTION_DAYS = 30;
+
+export function resolveNoticeKind(value: unknown): NoticeKind | null {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const text = value.trim().toLowerCase();
+    if (text === "cs-board" || text === "csboard" || text === "cs") {
+        return "cs-board";
+    }
+    if (text === "receiver" || text === "receiver-message") {
+        return "receiver";
+    }
+    if (text === "broadcast-mail" || text === "mail") {
+        return "broadcast-mail";
+    }
+    return null;
+}
+
+function noticeText(value: unknown, limit: number): string {
+    return typeof value === "string" ? value.trim().slice(0, limit) : "";
+}
+
+// 外部投入・保存ファイルの1件を検証して正規化する。不正ならnull。
+// idが無い場合は種別・受信時刻・題名・本文から決定的に作る (重複抑止用)。
+export function normalizeNoticeMessage(
+    input: unknown,
+    nowMs: number = Date.now(),
+): NoticeMessage | null {
+    if (input == null || typeof input !== "object") {
+        return null;
+    }
+    const value = input as any;
+    const kind = resolveNoticeKind(value.kind);
+    const title = noticeText(value.title, 256);
+    const body = noticeText(value.body, 4096);
+    if (kind == null || (title === "" && body === "")) {
+        return null;
+    }
+    const received = parseTimeMillis(value.receivedAtUnixMillis ?? value.receivedAt);
+    const receivedAtUnixMillis = received != null && received > 0 ? received : nowMs;
+    let id = noticeText(value.id, 128);
+    if (id === "") {
+        id = [kind, receivedAtUnixMillis, title, body].join(":");
+    }
+    const notice: NoticeMessage = {
+        id,
+        kind,
+        title: title === "" ? NOTICE_KIND_LABELS[kind] : title,
+        body,
+        receivedAtUnixMillis,
+        read: value.read === true,
+        displayMode: value.displayMode === "manual" ? "manual" : "auto",
+    };
+    const source = noticeText(value.source, 128);
+    if (source !== "") {
+        notice.source = source;
+    }
+    return notice;
+}
+
+export function normalizeNoticeMessages(value: unknown, nowMs: number = Date.now()): NoticeMessage[] {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+    const seen = new Set<string>();
+    const result: NoticeMessage[] = [];
+    for (const item of value) {
+        const notice = normalizeNoticeMessage(item, nowMs);
+        if (notice != null && !seen.has(notice.id)) {
+            seen.add(notice.id);
+            result.push(notice);
+        }
+    }
+    return sortNoticeMessages(result);
+}
+
+export function sortNoticeMessages(list: NoticeMessage[]): NoticeMessage[] {
+    return [...list].sort((a, b) =>
+        b.receivedAtUnixMillis - a.receivedAtUnixMillis || a.id.localeCompare(b.id));
+}
+
+// 保持期限と件数上限で古いものから落とす。retentionDays<=0は期限なし。
+export function pruneNoticeMessages(
+    list: NoticeMessage[],
+    options: { nowMs?: number, retentionDays?: number, limit?: number } = {},
+): NoticeMessage[] {
+    const nowMs = options.nowMs ?? Date.now();
+    const retentionDays = options.retentionDays ?? NOTICE_DEFAULT_RETENTION_DAYS;
+    const limit = Math.max(1, Math.floor(options.limit ?? NOTICE_DEFAULT_LIMIT) || NOTICE_DEFAULT_LIMIT);
+    const cutoff = retentionDays > 0 ? nowMs - retentionDays * 24 * 60 * 60 * 1000 : null;
+    return sortNoticeMessages(list)
+        .filter((n) => cutoff == null || n.receivedAtUnixMillis >= cutoff)
+        .slice(0, limit);
+}
+
+// 追加する。同じidが既にあれば既存を保持し added=false (既読状態を戻さない)。
+export function upsertNoticeMessage(
+    list: NoticeMessage[],
+    notice: NoticeMessage,
+    options: { nowMs?: number, retentionDays?: number, limit?: number } = {},
+): { list: NoticeMessage[], added: boolean } {
+    if (list.some((n) => n.id === notice.id)) {
+        return { list: pruneNoticeMessages(list, options), added: false };
+    }
+    return { list: pruneNoticeMessages([notice, ...list], options), added: true };
+}
+
+export function markNoticeMessagesRead(
+    list: NoticeMessage[],
+    ids?: string[] | null,
+): NoticeMessage[] {
+    const targets = ids == null ? null : new Set(ids);
+    return list.map((n) => targets == null || targets.has(n.id) ? { ...n, read: true } : n);
+}
+
+export function unreadNoticeCount(list: NoticeMessage[], kind?: NoticeKind): number {
+    return list.filter((n) => !n.read && (kind == null || n.kind === kind)).length;
+}
+
+// 受信時に自動表示してよいか。全体設定off・手動表示・既読は出さない。
+export function shouldAutoDisplayNotice(
+    notice: NoticeMessage,
+    options: { enabled?: boolean, autoDisplay?: boolean } = {},
+): boolean {
+    return options.enabled !== false
+        && options.autoDisplay !== false
+        && notice.displayMode === "auto"
+        && !notice.read;
+}
+
+// 一覧オーバーレイ用の行。未読には印を付け、本文は1行に畳む。
+export function noticeListLines(list: NoticeMessage[], limit = 15): string[] {
+    return sortNoticeMessages(list).slice(0, Math.max(1, limit)).map((n) => {
+        const date = new Date(n.receivedAtUnixMillis);
+        const stamp = Number.isFinite(date.getTime())
+            ? `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`
+            : "";
+        const body = n.body.replace(/\s+/g, " ").trim();
+        return `${n.read ? "" : "[未読] "}[${NOTICE_KIND_LABELS[n.kind]}] ${stamp} ${n.title}`
+            + (body !== "" ? ` - ${body.slice(0, 120)}` : "");
+    });
+}
