@@ -61,6 +61,9 @@ function sanitizeBoundaries(boundaries: Html5Application["boundaries"]): Html5Ap
 }
 
 function sanitizeApplication(app: Html5Application): Html5Application | null {
+    if (!validId(app.applicationType)) {
+        return null;
+    }
     if (!validId(app.organizationId) || !validId(app.applicationId)) {
         return null;
     }
@@ -146,8 +149,10 @@ export function parseXMLAIT(xml: string, source: string): Html5AIT | null {
             organizationId: orgId,
             applicationId: appId,
             controlCode,
-            // ISDB-HTML: 放送通信連携HTML5 (0x0010), ARIB-HTML5 (0x0011)
-            applicationType: typeName === "ARIB-HTML5" ? 0x0011 : 0x0010,
+            // ISDB-HTML: 放送通信連携HTML5 (0x0010), ARIB-HTML5 (0x0011)。
+            // 未知のtypeは0x0010に寄せず除外する。
+            applicationType: typeName === "ARIB-HTML5" ? 0x0011
+                : typeName == null || typeName === "ISDB-HTML" ? 0x0010 : -1,
             typeName,
             priority,
             url: joinUrl(urlBase, location),
@@ -332,12 +337,21 @@ export class AITControlledAppHost implements AITControlledApp {
         }
         const entry = this.entries.get(aitUri);
         if (entry?.state === "received" && entry.ait != null) {
-            // 最新の状態に基づいて処理を行う
-            this.fetch(aitUri).then(ait => launch(ait ?? entry.ait!));
-            return 1;
+            // 手元のAITで即判定し、成否をそのまま返す。最新状態は裏で取り直す。
+            const ok = launch(entry.ait);
+            this.fetch(aitUri).then(ait => {
+                if (ait != null && this.entries.get(aitUri) === entry) {
+                    entry.ait = ait;
+                }
+            });
+            return ok ? 1 : NaN;
         }
-        // 取得してから起動 (非同期で起動するのでスクリプトは継続する)
-        this.fetch(aitUri).then(ait => launch(ait));
-        return 1;
+        if (entry?.state === "error") {
+            return NaN;
+        }
+        // 未取得: 起動できる保証がないので成功を返さない。
+        // 取得は進めておき、次回呼び出しで判定できるようにする。
+        this.startReceivingAIT(aitUri, activeDocument);
+        return NaN;
     }
 }

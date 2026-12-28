@@ -13,6 +13,17 @@ import {
     removeReservation,
     resolveFontAssignmentMode,
     upsertReservation,
+    finiteNumber,
+    html5FontCss,
+    markReservationExecuted,
+    matchManagedUrl,
+    normalizeEventMask,
+    parseTtml,
+    reservationConflicts,
+    reservationStatus,
+    sameReservationTarget,
+    sanitizeKeyCodes,
+    ttmlCueAt,
 } from "../src/receiver_features.ts";
 
 const defaults = { originalNetworkId: 0x7fe0, transportStreamId: 0x7fe0, serviceId: 0x0400, eventId: null, seriesId: null };
@@ -85,4 +96,72 @@ test("local font faces are registered for captions with bold as weight 700", () 
     assert.ok(split.squareGothic.startsWith(`'${localFontFamilies.square}', Kosugi`));
     const shared = fontStacksForMode("shared");
     assert.equal(shared.squareGothic, shared.roundGothic);
+});
+
+test("boundary matching is segment, port and host strict", () => {
+    assert.ok(matchManagedUrl("https://example.jp/app/page", "https://example.jp/app") >= 0);
+    assert.equal(matchManagedUrl("https://example.jp/application", "https://example.jp/app"), -1);
+    assert.equal(matchManagedUrl("https://sub.example.jp/app", "https://example.jp/app"), -1);
+    assert.ok(matchManagedUrl("https://sub.example.jp/app", "*.example.jp/app") >= 0);
+    assert.equal(matchManagedUrl("https://example.jp:8443/app", "https://example.jp/app"), -1);
+    assert.ok(matchManagedUrl("https://example.jp:8443/app", "https://example.jp:8443/app") >= 0);
+    assert.equal(matchManagedUrl("http://example.jp/app", "https://example.jp/app"), -1);
+});
+
+test("reservation nulls are not wildcards and series survives execution", () => {
+    const start = new Date("2027-01-01T12:00:00+09:00");
+    const single = makeReservation("record", { ...defaults, event_id: 10 }, defaults, start, 1800);
+    const series = makeReservation("record", { ...defaults, series_id: 7 }, defaults, start, 1800);
+    assert.ok(single && series);
+    assert.equal(sameReservationTarget(single, series), false);
+    assert.equal(removeReservation([single], series).length, 1);
+    const after = markReservationExecuted([series], series);
+    assert.equal(after.length, 1);
+    assert.equal(after[0].startTimeUnixMillis, null);
+    assert.equal(reservationStatus(after[0], Date.now()), "series-awaiting-next");
+    const noStart = makeReservation("record", { ...defaults, event_id: 11 }, defaults);
+    assert.equal(reservationStatus(noStart, Date.now()), "unschedulable-no-start");
+    // 長さ不明の録画には上限が仮置きされる
+    assert.ok(noStart.durationSeconds > 0 && noStart.durationAssumed);
+});
+
+test("overlapping record reservations conflict", () => {
+    const start = new Date("2027-01-01T12:00:00+09:00");
+    const a = makeReservation("record", { ...defaults, event_id: 1 }, defaults, start, 3600);
+    const b = makeReservation("record", { ...defaults, service_id: 0x0401, event_id: 2 }, defaults, start, 3600);
+    assert.equal(reservationConflicts([a, b]).length, 1);
+    const c = makeReservation("record", { ...defaults, service_id: 0x0401, event_id: 3 }, defaults, new Date(start.getTime() + 7200_000), 3600);
+    assert.equal(reservationConflicts([a, c]).length, 0);
+});
+
+test("normalization rejects empty and out-of-range values", () => {
+    assert.equal(finiteNumber(""), null);
+    assert.equal(finiteNumber("  "), null);
+    assert.equal(finiteNumber("12"), 12);
+    assert.equal(parseEventReference({ original_network_id: 0x10000, transport_stream_id: 1, service_id: 2 }, defaults), null);
+    assert.equal(normalizeEventMask(0xffff), 0x1f);
+    assert.equal(normalizeEventMask(undefined), 0x1f);
+    assert.deepEqual(
+        sanitizeKeyCodes({ VK_ENTER: 13, "bad-name": 1, VK_X: 0x10000, VK_Y: "z" }, new Set(["VK_ENTER"])),
+        {},
+    );
+    assert.deepEqual(sanitizeKeyCodes({ VK_ENTER: 13 }), { VK_ENTER: 13 });
+});
+
+test("ttml cues parse and select by time", () => {
+    const cues = parseTtml('<tt><body><div><p begin="00:00:01.000" end="00:00:03.500">あ<br/>い</p><p begin="4s" dur="2s">う&amp;え</p></div></body></tt>');
+    assert.equal(cues.length, 2);
+    assert.equal(cues[0].text, "あ\nい");
+    assert.equal(ttmlCueAt(cues, 2000).text, "あ\nい");
+    assert.equal(ttmlCueAt(cues, 5000).text, "う&え");
+    assert.equal(ttmlCueAt(cues, 7000), null);
+});
+
+test("html5 font css covers square, round, serif and monospace", () => {
+    const css = html5FontCss("split", "https://example.invalid/dist/");
+    assert.match(css, /local-square\.ttf/);
+    assert.match(css, /local-round\.ttf/);
+    assert.match(css, /local-bold-round\.ttf/);
+    assert.match(css, /data-font="serif"/);
+    assert.match(css, /data-font="monospace"/);
 });

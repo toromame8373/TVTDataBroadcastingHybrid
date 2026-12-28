@@ -15,19 +15,38 @@ export type Reservation = EventReference & {
     startTimeUnixMillis: number | null;
     durationSeconds: number | null;
     expireTimeUnixMillis: number | null;
+    // シリーズ予約 (実行後も次回放送を探すため残す)
+    series?: boolean;
+    // 長さ不明の録画に上限を仮置きした場合true
+    durationAssumed?: boolean;
 };
 
-function finiteNumber(value: unknown): number | null {
-    const n = typeof value === "string" ? Number(value) : value;
-    return typeof n === "number" && Number.isFinite(n) ? n : null;
+// 長さ不明の録画予約に仮置きする上限 (止まらない録画を防ぐ)
+export const DEFAULT_RECORD_DURATION_SECONDS = 3 * 60 * 60;
+
+export function finiteNumber(value: unknown): number | null {
+    if (typeof value === "string") {
+        const text = value.trim();
+        if (text === "") {
+            return null;
+        }
+        const n = Number(text);
+        return Number.isFinite(n) ? n : null;
+    }
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+// 未指定 (undefined/null/-1) のときだけfallbackを使う。
+// 範囲外・不正な値が明示された場合は静かに置換せずnullを返す。
 function idNumber(value: unknown, fallback: number | null): number | null {
-    const n = finiteNumber(value);
-    if (n == null || n < 0 || n > 0xffff) {
+    if (value == null || value === -1 || value === "-1") {
         return fallback;
     }
-    return Math.trunc(n);
+    const n = finiteNumber(value);
+    if (n == null || n < 0 || n > 0xffff || !Number.isInteger(n)) {
+        return null;
+    }
+    return n;
 }
 
 export function parseEventReference(input: unknown, defaults: Partial<EventReference>): EventReference | null {
@@ -98,12 +117,16 @@ export function makeReservation(
         return null;
     }
     const duration = finiteNumber(durationSeconds ?? (input as any)?.duration_seconds ?? (input as any)?.durationSeconds);
+    const series = (input as any)?.series === true || ref.seriesId != null;
+    const assumed = kind === "record" && !(duration != null && duration > 0);
     return {
         ...ref,
         kind,
         startTimeUnixMillis: parseTimeMillis(startTime ?? (input as any)?.start_time ?? (input as any)?.startTime),
-        durationSeconds: duration != null && duration > 0 ? Math.trunc(duration) : null,
+        durationSeconds: duration != null && duration > 0 ? Math.trunc(duration) : assumed ? DEFAULT_RECORD_DURATION_SECONDS : null,
         expireTimeUnixMillis: parseTimeMillis(expireTime ?? (input as any)?.expire_date ?? (input as any)?.expireTime),
+        series,
+        durationAssumed: assumed || (input as any)?.durationAssumed === true,
     };
 }
 
@@ -119,15 +142,80 @@ export function reservationKey(r: Reservation): string {
     ].join(":");
 }
 
+// nullをワイルドカードにしない。シリーズ同士だけは開始時刻・イベントが
+// 違っても同じシリーズとして扱う (解除で単発予約を消さないため)。
 export function sameReservationTarget(a: Reservation, b: Reservation): boolean {
-    return a.kind === b.kind
-        && a.originalNetworkId === b.originalNetworkId
-        && a.transportStreamId === b.transportStreamId
-        && a.serviceId === b.serviceId
-        && (a.eventId == null || b.eventId == null || a.eventId === b.eventId)
-        && (a.seriesId == null || b.seriesId == null || a.seriesId === b.seriesId)
-        && (a.startTimeUnixMillis == null || b.startTimeUnixMillis == null
-            || Math.abs(a.startTimeUnixMillis - b.startTimeUnixMillis) < 60_000);
+    if (a.kind !== b.kind
+        || a.originalNetworkId !== b.originalNetworkId
+        || a.transportStreamId !== b.transportStreamId
+        || a.serviceId !== b.serviceId) {
+        return false;
+    }
+    if (a.seriesId != null && b.seriesId != null) {
+        return a.seriesId === b.seriesId;
+    }
+    if ((a.seriesId == null) !== (b.seriesId == null)) {
+        return false;
+    }
+    if (a.eventId !== b.eventId) {
+        return false;
+    }
+    if (a.startTimeUnixMillis == null || b.startTimeUnixMillis == null) {
+        return a.startTimeUnixMillis === b.startTimeUnixMillis;
+    }
+    return Math.abs(a.startTimeUnixMillis - b.startTimeUnixMillis) < 60_000;
+}
+
+export type ReservationStatus =
+    | "scheduled"
+    | "series-awaiting-next"
+    | "unschedulable-no-start"
+    | "expired";
+
+// 照会結果を正直にするための状態判定。開始時刻が取れない単発予約は
+// 「予約済み」ではなく実行不能として区別する。
+export function reservationStatus(r: Reservation, nowMillis: number): ReservationStatus {
+    if (r.expireTimeUnixMillis != null && r.expireTimeUnixMillis < nowMillis) {
+        return "expired";
+    }
+    if (r.startTimeUnixMillis == null) {
+        return r.series || r.seriesId != null ? "series-awaiting-next" : "unschedulable-no-start";
+    }
+    return "scheduled";
+}
+
+// 時間帯が重なる録画予約の競合 (同一サービス含む) を列挙する
+export function reservationConflicts(list: Reservation[]): [Reservation, Reservation][] {
+    const conflicts: [Reservation, Reservation][] = [];
+    const records = list.filter(r => r.kind === "record" && r.startTimeUnixMillis != null);
+    for (let i = 0; i < records.length; i++) {
+        for (let j = i + 1; j < records.length; j++) {
+            const a = records[i];
+            const b = records[j];
+            if (sameReservationTarget(a, b)) {
+                continue;
+            }
+            const aEnd = a.startTimeUnixMillis! + (a.durationSeconds ?? DEFAULT_RECORD_DURATION_SECONDS) * 1000;
+            const bEnd = b.startTimeUnixMillis! + (b.durationSeconds ?? DEFAULT_RECORD_DURATION_SECONDS) * 1000;
+            if (a.startTimeUnixMillis! < bEnd && b.startTimeUnixMillis! < aEnd) {
+                conflicts.push([a, b]);
+            }
+        }
+    }
+    return conflicts;
+}
+
+// 実行後の後始末。シリーズ予約は消さず、次回放送を探す状態に戻す。
+export function markReservationExecuted(list: Reservation[], executed: Reservation): Reservation[] {
+    const result: Reservation[] = [];
+    for (const r of list) {
+        if (!sameReservationTarget(r, executed)) {
+            result.push(r);
+        } else if (r.series || r.seriesId != null) {
+            result.push({ ...r, eventId: null, startTimeUnixMillis: null });
+        }
+    }
+    return normalizeReservations(result);
 }
 
 export function normalizeReservations(value: unknown): Reservation[] {
@@ -265,4 +353,180 @@ export function fontStacksForMode(mode: FontAssignmentMode) {
         } as const;
     }
     return fontStacks;
+}
+
+// ---------------------------------------------------------------
+// 境界 (managed URL) マッチング
+// パスはセグメント境界で照合し (/app は /application に一致しない)、
+// ポートは明示があれば一致必須・無ければ既定ポートのみ、
+// サブドメインは "*.example.jp" の明示表記でのみ許可する。
+// 一致したら優先度スコア (大きいほど具体的)、しなければ -1。
+// ---------------------------------------------------------------
+export function matchManagedUrl(urlText: string, managed: string): number {
+    let url: URL;
+    try {
+        url = new URL(urlText);
+    } catch {
+        return -1;
+    }
+    const text = managed.trim();
+    if (text === "") {
+        return -1;
+    }
+    const hasScheme = /^https?:\/\//i.test(text);
+    const wildcard = !hasScheme && text.startsWith("*.");
+    let m: URL;
+    try {
+        m = new URL(hasScheme ? text : "http://" + (wildcard ? text.slice(2) : text));
+    } catch {
+        return -1;
+    }
+    if (hasScheme && m.protocol !== url.protocol) {
+        return -1;
+    }
+    if (wildcard) {
+        if (!url.hostname.endsWith("." + m.hostname)) {
+            return -1;
+        }
+    } else if (url.hostname !== m.hostname) {
+        return -1;
+    }
+    // ポート: 明示があれば一致必須、無ければ既定ポート (空) のみ
+    if (m.port !== "") {
+        if (url.port !== m.port) {
+            return -1;
+        }
+    } else if (url.port !== "") {
+        return -1;
+    }
+    const hasPath = m.pathname !== "/" || /^https?:\/\/[^/]+\//i.test(text) || /^[^/]+\//.test(text.replace(/^\*\./, ""));
+    if (hasPath) {
+        const base = m.pathname.endsWith("/") ? m.pathname.slice(0, -1) : m.pathname;
+        if (url.pathname !== base && !url.pathname.startsWith(base + "/")) {
+            return -1;
+        }
+        return 1000 + m.pathname.length;
+    }
+    return m.hostname.length;
+}
+
+// ---------------------------------------------------------------
+// イベントマスク正規化 (1=即時, 2=NPT, 4=ESイベント, 8=DSM-CCイベント,
+// 16=AIT更新)。範囲外ビットは丸める。
+// ---------------------------------------------------------------
+export const EVENT_MASK_BITS = 0x1f;
+export function normalizeEventMask(value: unknown): number {
+    const n = finiteNumber(value);
+    if (n == null) {
+        return EVENT_MASK_BITS;
+    }
+    return Math.trunc(n) & EVENT_MASK_BITS;
+}
+
+// ---------------------------------------------------------------
+// キーコード上書きの検証。予約済みプロパティ名や不正値で
+// ランタイム初期化が落ちないよう、使えるものだけ残す。
+// ---------------------------------------------------------------
+export function sanitizeKeyCodes(
+    input: unknown,
+    reservedNames: ReadonlySet<string> = new Set(),
+): { [name: string]: number } {
+    const result: { [name: string]: number } = {};
+    if (input == null || typeof input !== "object") {
+        return result;
+    }
+    for (const [name, value] of Object.entries(input as Record<string, unknown>)) {
+        if (!/^VK_[A-Z0-9_]+$/.test(name) || reservedNames.has(name)) {
+            continue;
+        }
+        const n = finiteNumber(value);
+        if (n == null || !Number.isInteger(n) || n < 0 || n > 0xffff) {
+            continue;
+        }
+        result[name] = n;
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------
+// ARIB-TTML 字幕の最小パーサ (p/span、begin/end/dur、テキスト)。
+// ルビ・外字・レイアウト等の高度な指定は扱わない。
+// ---------------------------------------------------------------
+export type TtmlCue = { beginMs: number, endMs: number | null, text: string };
+
+function parseTtmlTime(value: string | undefined): number | null {
+    if (value == null) {
+        return null;
+    }
+    const text = value.trim();
+    const clock = /^(?:(\d+):)?(\d{1,2}):(\d{1,2})(?:\.(\d{1,3}))?$/.exec(text);
+    if (clock) {
+        return ((Number(clock[1] ?? 0) * 60 + Number(clock[2])) * 60 + Number(clock[3])) * 1000
+            + Number((clock[4] ?? "0").padEnd(3, "0"));
+    }
+    const offset = /^(\d+(?:\.\d+)?)(ms|s|m|h)$/.exec(text);
+    if (offset) {
+        const factor = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 }[offset[2] as "ms" | "s" | "m" | "h"];
+        return Math.round(Number(offset[1]) * factor);
+    }
+    return null;
+}
+
+function decodeXmlEntities(text: string): string {
+    return text
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
+        .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+        .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+}
+
+export function parseTtml(xml: string): TtmlCue[] {
+    const cues: TtmlCue[] = [];
+    const pPattern = /<p\b([^>]*)>([\s\S]*?)<\/p\s*>/gi;
+    let match: RegExpExecArray | null;
+    while ((match = pPattern.exec(xml)) != null) {
+        const attrs = match[1];
+        const attr = (name: string) => new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`).exec(attrs)?.[1]
+            ?? new RegExp(`\\b${name}\\s*=\\s*'([^']*)'`).exec(attrs)?.[1];
+        const beginMs = parseTtmlTime(attr("begin")) ?? 0;
+        let endMs = parseTtmlTime(attr("end"));
+        const durMs = parseTtmlTime(attr("dur"));
+        if (endMs == null && durMs != null) {
+            endMs = beginMs + durMs;
+        }
+        const text = decodeXmlEntities(
+            match[2].replace(/<br\b[^>]*\/?>/gi, "\n").replace(/<[^>]+>/g, ""),
+        ).replace(/[ \t]+\n/g, "\n").trim();
+        if (text !== "") {
+            cues.push({ beginMs, endMs, text });
+        }
+    }
+    return cues.sort((a, b) => a.beginMs - b.beginMs);
+}
+
+export function ttmlCueAt(cues: TtmlCue[], timeMs: number): TtmlCue | null {
+    let current: TtmlCue | null = null;
+    for (const cue of cues) {
+        if (cue.beginMs <= timeMs && (cue.endMs == null || timeMs < cue.endMs)) {
+            current = cue;
+        }
+    }
+    return current;
+}
+
+// ---------------------------------------------------------------
+// HTML5アプリ文書へ注入するフォントCSS。角/丸/太丸と
+// serif→丸、monospace→角 の寄せを含める。
+// ---------------------------------------------------------------
+export function html5FontCss(mode: FontAssignmentMode, basePath: string): string {
+    const stacks = fontStacksForMode(mode);
+    return [
+        localFontFaceCss(basePath),
+        `:root { --arib-font-round: ${stacks.roundGothic}; --arib-font-square: ${stacks.squareGothic}; }`,
+        `body { font-family: ${stacks.squareGothic}; }`,
+        `.arib-round, [data-font="round"] { font-family: ${stacks.roundGothic}; }`,
+        `.arib-square, [data-font="square"] { font-family: ${stacks.squareGothic}; }`,
+        `.arib-serif, [data-font="serif"] { font-family: ${stacks.serif}; }`,
+        `.arib-monospace, [data-font="monospace"] { font-family: ${stacks.monospace}; }`,
+    ].join("\n");
 }

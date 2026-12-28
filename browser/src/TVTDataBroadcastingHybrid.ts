@@ -298,6 +298,7 @@ let html5AutoStartBroadcastAIT = true;
 let residentAppVersion: { [appName: string]: any[] } = {};
 // nativeが挿入中のB-CASカードから読み取ったカードID (16進12桁)
 let cardIdHex: string | null = null;
+let deviceIdentifiers: { [type: string]: string } = {};
 let browserVersion = "1.0";
 let eventMask = 0xffff;
 
@@ -341,37 +342,92 @@ const aitHost = new AITControlledAppHost({
         console.log("launchHtml5", app, ait);
         postMessage({
             type: "launchHtml5",
+            autoStart: false,
             ...aitToMessage(app, ait),
         });
         return true;
     },
-    supportedApplicationTypes: new Set([0x0010]),
+    supportedApplicationTypes: new Set([0x0010, 0x0011]),
     log: (...args) => console.log(...args),
 });
 
 // 放送で伝送されるAITのAUTOSTART/KILL処理 (STD-B24 第四編)
 let broadcastAutoStarted: string | null = null;
+let broadcastAutoStartedUrl: string | null = null;
+// 手動終了したアプリは、AITから消えるかURLが変わるまで再起動しない
+const broadcastSuppressed = new Set<string>();
+let broadcastGeneration = 0;
 function processBroadcastAIT() {
     const ait = aitHost.getBroadcastAIT();
-    if (ait == null || !html5Enabled) {
+    if (!html5Enabled) {
+        return;
+    }
+    if (ait == null) {
+        if (broadcastAutoStarted != null) {
+            broadcastAutoStarted = null;
+            broadcastAutoStartedUrl = null;
+            broadcastGeneration++;
+            postMessage({ type: "killHtml5", reason: "ait-gone" });
+        }
+        broadcastSuppressed.clear();
         return;
     }
     const running = broadcastAutoStarted;
     if (running != null) {
         const app = ait.applications.find(x => `${x.organizationId}.${x.applicationId}` === running);
-        if (app == null || app.controlCode === 0x04) {
+        if (app == null || app.controlCode === 0x03 || app.controlCode === 0x04 || app.controlCode === 0x07) {
+            // DESTROY/KILL/DISABLED/消滅で終了
             broadcastAutoStarted = null;
+            broadcastAutoStartedUrl = null;
+            broadcastGeneration++;
             postMessage({ type: "killHtml5", reason: "ait" });
+            return;
+        }
+        if (app.controlCode === 0x02) {
+            // PRESENTへの変化では自動起動を維持しない
+            broadcastAutoStarted = null;
+            broadcastAutoStartedUrl = null;
+            broadcastGeneration++;
+            postMessage({ type: "killHtml5", reason: "ait-present" });
+            return;
+        }
+        if (app.url != null && broadcastAutoStartedUrl != null && app.url !== broadcastAutoStartedUrl) {
+            // URL変更は新世代として起動し直す
+            broadcastAutoStartedUrl = app.url;
+            const generation = ++broadcastGeneration;
+            queueMicrotask(() => {
+                if (generation === broadcastGeneration && broadcastAutoStarted === running) {
+                    postMessage({ type: "launchHtml5", autoStart: true, ...aitToMessage(app, ait) });
+                }
+            });
         }
         return;
     }
     if (!html5AutoStartBroadcastAIT || !(networkEnabled && !isRecord)) {
         return;
     }
-    const autostart = ait.applications.filter(x => x.controlCode === 0x01 && x.url != null && x.applicationType === 0x0010).sort((a, b) => b.priority - a.priority)[0];
+    const autostart = ait.applications
+        .filter(x => x.controlCode === 0x01 && x.url != null && (x.applicationType === 0x0010 || x.applicationType === 0x0011))
+        .filter(x => !broadcastSuppressed.has(`${x.organizationId}.${x.applicationId}:${x.url}`))
+        .sort((a, b) => b.priority - a.priority)[0];
     if (autostart != null) {
         broadcastAutoStarted = `${autostart.organizationId}.${autostart.applicationId}`;
-        postMessage({ type: "launchHtml5", ...aitToMessage(autostart, ait) });
+        broadcastAutoStartedUrl = autostart.url;
+        const generation = ++broadcastGeneration;
+        queueMicrotask(() => {
+            if (generation === broadcastGeneration && broadcastAutoStarted != null) {
+                postMessage({ type: "launchHtml5", autoStart: true, ...aitToMessage(autostart, ait) });
+            }
+        });
+    }
+}
+// nativeから手動終了が通知されたら再起動を抑止する
+function suppressBroadcastAutoStart() {
+    if (broadcastAutoStarted != null) {
+        broadcastSuppressed.add(`${broadcastAutoStarted}:${broadcastAutoStartedUrl ?? ""}`);
+        broadcastAutoStarted = null;
+        broadcastAutoStartedUrl = null;
+        broadcastGeneration++;
     }
 }
 
@@ -442,11 +498,8 @@ const bmlBrowser = new BMLBrowser({
             return residentAppVersion[appName] ?? null;
         },
         getIRDID(type) {
-            // type===5: B-CASカードID (nativeが挿入中のカードから読み取って通知する)
-            if (type === 5) {
-                return cardIdHex;
-            }
-            return null;
+            // 種別はCA_system_id。nativeが実カードから読んだ値を種別ごとに返す
+            return deviceIdentifiers[String(type)] ?? (type === 5 ? cardIdHex : null);
         },
         aitControlledApp: aitHost,
     },
@@ -728,6 +781,7 @@ type ToWebViewMessage = {
     browserVersion?: string,
     eventMask?: number,
     reservations?: Reservation[],
+    deviceIdentifiers?: { [type: string]: string },
 } | {
     type: "html5Stopped",
 } | {
@@ -858,8 +912,14 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         if (data.reservations != null) {
             reservationCache = normalizeReservations(data.reservations);
         }
+        if (data.deviceIdentifiers != null) {
+            deviceIdentifiers = data.deviceIdentifiers;
+        }
+        // 設定が後から来た場合もAUTOSTART判定をやり直す
+        processBroadcastAIT();
     } else if (data.type === "html5Stopped") {
-        broadcastAutoStarted = null;
+        // 手動終了: 同じAIT/URLでは自動再起動しない
+        suppressBroadcastAutoStart();
     } else if (data.type === "bmlVisibility") {
         // 子要素のvisibilityで打ち消されないようにopacityで隠す
         browserElement.style.opacity = data.visible ? "" : "0";

@@ -9,6 +9,15 @@
 
 import { romsoundData } from "../../web-bml/dist/client/romsound_data.js";
 import {
+    html5FontCss,
+    matchManagedUrl,
+    normalizeEventMask,
+    parseTtml,
+    reservationConflicts,
+    reservationStatus,
+    resolveFontAssignmentMode,
+    sanitizeKeyCodes,
+    ttmlCueAt,
     makeReservation,
     normalizeReservations,
     parseCompanionMessage,
@@ -58,6 +67,8 @@ type RuntimeConfig = {
     browserVersion?: string,
     refusedKeys?: string[],
     eventMask?: number,
+    fontAssignmentMode?: string,
+    fontBaseUrl?: string,
 };
 
 declare global {
@@ -72,6 +83,8 @@ declare global {
         return;
     }
     const config = window.__aribHtml5Config;
+    // カードID等を含む設定はページスクリプトから読めないよう即座に消す
+    delete window.__aribHtml5Config;
     if (config == null || window.__aribHtml5 != null) {
         return;
     }
@@ -91,6 +104,10 @@ declare global {
 
     // 同期呼び出し (同期XHR, nativeのWebResourceRequestedで処理される)
     function rpc(method: string, params?: any): any {
+        if (!isManagedNow()) {
+            log("rpc refused outside managed area", method);
+            return undefined;
+        }
         try {
             const xhr = new XMLHttpRequest();
             xhr.open("POST", config!.rpcUrl, false);
@@ -149,67 +166,43 @@ declare global {
     // パーミッション (STD-0013 6.1.3, 8.1.4.3.17.1 / TR-B39 10.7.1)
     // 文書のURLに最長一致するバウンダリのpermission_bitmapを適用
     // ---------------------------------------------------------------
-    function matchBoundary(url: URL, managed: string): number {
-        let m: URL;
-        try {
-            m = new URL(/^https?:\/\//i.test(managed) ? managed : "http://" + managed);
-        } catch {
-            return -1;
-        }
-        if (m.protocol !== url.protocol && /^https?:\/\//i.test(managed)) {
-            return -1;
-        }
-        const hasPath = m.pathname !== "/" || /^https?:\/\/[^/]+\//i.test(managed);
-        if (hasPath) {
-            if (url.hostname !== m.hostname) {
-                return -1;
-            }
-            if (!url.pathname.startsWith(m.pathname)) {
-                return -1;
-            }
-            return 1000 + m.pathname.length;
-        }
-        if (url.hostname === m.hostname || url.hostname.endsWith("." + m.hostname)) {
-            return m.hostname.length;
-        }
-        return -1;
-    }
+    // addPermissionManagedAreaで追加された領域 (権限判定に実際に効く)
+    const addedAreas: { permission: number[] | null, urls: string[] | null }[] = [];
     function currentPermission(): number {
         if (config!.profile === "bs4k" && location.hostname.endsWith(".invalid")) {
             // 放送で伝送されたコンテンツは全権限
             return 0x1fff;
         }
-        const boundaries = config!.app.boundaries;
+        const boundaries = [
+            ...config!.app.boundaries,
+            ...addedAreas.map(a => ({ permissionBitmaps: a.permission ?? [], managedURLs: a.urls ?? [] })),
+        ];
         if (boundaries.length === 0) {
-            // 記述子が無い場合はバウンダリ無限大かつ全て許可
-            return 0x1fff;
-        }
-        let url: URL;
-        try {
-            url = new URL(location.href);
-        } catch {
-            return 0;
+            // 記述子が無い場合は全権限にせず、境界外として扱う
+            return -1;
         }
         let best = -2;
         let bitmap = -1;
         for (const b of boundaries) {
-            const urls = b.managedURLs.length === 0 ? [null] : b.managedURLs;
-            for (const u of urls) {
-                const score = u == null ? -1 + 0.5 : matchBoundary(url, u);
-                if (score > best && (u == null || score >= 0)) {
+            // managedURLsが空の境界は全URL一致にしない
+            for (const u of b.managedURLs) {
+                const score = matchManagedUrl(location.href, u);
+                if (score >= 0 && score > best) {
                     best = score;
                     bitmap = b.permissionBitmaps.find(x => (x >> 13) === 0) ?? b.permissionBitmaps[0] ?? 0;
                 }
             }
         }
-        // バウンダリ外
         return bitmap < 0 ? -1 : (bitmap & 0x1fff);
+    }
+    // SPA遷移でも再評価する。権限は固定値でなく都度計算する。
+    function isManagedNow(): boolean {
+        return currentPermission() >= 0;
     }
     const permission = currentPermission();
     const managed = permission >= 0;
     log("permission", permission.toString(16), "managed", managed);
-    if (!managed) {
-        // バウンダリ外: 非マネージド状態 (放送関連APIは使用不可)
+    if (!isManagedNow()) {
         post({ type: "html5Unmanaged", url: location.href });
     }
     const PERM = {
@@ -225,7 +218,8 @@ declare global {
         CAS: 1 << 3,
     };
     function requirePermission(bit: number) {
-        if (!managed || (permission & bit) === 0) {
+        const current = currentPermission();
+        if (current < 0 || (current & bit) === 0) {
             raise("NOT_AUTHORIZED_ERR");
         }
     }
@@ -314,8 +308,9 @@ declare global {
         if (reservation.startTimeUnixMillis == null && timing?.startTimeUnixMillis != null) {
             reservation.startTimeUnixMillis = timing.startTimeUnixMillis;
         }
-        if (reservation.durationSeconds == null && timing?.durationSeconds != null) {
+        if (reservation.durationAssumed && timing?.durationSeconds != null) {
             reservation.durationSeconds = timing.durationSeconds;
+            reservation.durationAssumed = false;
         }
         if (reservation.eventId == null && timing != null) {
             reservation.eventId = timing.eventId;
@@ -335,7 +330,14 @@ declare global {
     function scheduleReservation(kind: ReservationKind, eventRef: any, startTime?: any, expireTime?: any) {
         requirePermission(PERM.RESERVE);
         const reservation = buildReservation(kind, eventRef, startTime, expireTime);
-        saveReservations(upsertReservation(loadReservations(), reservation));
+        if (reservationStatus(reservation, Date.now()) === "unschedulable-no-start") {
+            raise("INVALID_PARAM_ERR");
+        }
+        const next = upsertReservation(loadReservations(), reservation);
+        if (reservationConflicts(next).length > 0) {
+            raise("MISC_ERR");
+        }
+        saveReservations(next);
     }
     function unscheduleReservation(kind: ReservationKind, eventRef: any) {
         requirePermission(PERM.RESERVE);
@@ -345,7 +347,9 @@ declare global {
     function isReservationScheduled(kind: ReservationKind, eventRef: any, startTime?: any, expireTime?: any): boolean {
         requirePermission(PERM.RESERVE);
         const reservation = buildReservation(kind, eventRef, startTime, expireTime);
-        return loadReservations().some(x => sameReservationTarget(x, reservation));
+        return loadReservations().some(x => sameReservationTarget(x, reservation)
+            && reservationStatus(x, Date.now()) !== "unschedulable-no-start"
+            && reservationStatus(x, Date.now()) !== "expired");
     }
 
     // ---------------------------------------------------------------
@@ -413,12 +417,14 @@ declare global {
         }
     })();
     function processEventMessages(data: { componentId: number, events: any[] }) {
-        const eventMask = config!.eventMask ?? 0xffff;
+        const eventMask = normalizeEventMask(config!.eventMask);
         for (const ev of data.events) {
-            if (ev.type !== "immediateEvent" && ev.type !== "nptEvent") {
-                continue;
-            }
-            if ((eventMask & (ev.type === "immediateEvent" ? 1 : 2)) === 0) {
+            const maskBit = ev.type === "immediateEvent" ? 1
+                : ev.type === "nptEvent" ? 2
+                : ev.type === "esEvent" ? 4
+                : ev.type === "dsmccEvent" ? 8
+                : ev.type === "aitEvent" ? 16 : 0;
+            if (maskBit === 0 || (eventMask & maskBit) === 0) {
                 continue;
             }
             // event_msg_id: 上位8bit message_id, 下位8bit message_version
@@ -463,7 +469,7 @@ declare global {
     // ---------------------------------------------------------------
     const streamEvent = {
         getEventMask(): number {
-            return config!.eventMask ?? 0xffff;
+            return normalizeEventMask(config!.eventMask);
         },
         addGeneralEventMessageListener(params: any, listener: (msg: any) => void) {
             requirePermission(PERM.MISC);
@@ -811,8 +817,11 @@ declare global {
     for (const [name, value] of Object.entries(ks)) {
         Object.defineProperty(keySet, name, { value, enumerable: true });
     }
-    for (const [name, value] of Object.entries(config.keyCodes)) {
-        Object.defineProperty(window, name, { value, enumerable: false, configurable: true });
+    const safeKeyCodes = sanitizeKeyCodes(config.keyCodes, new Set(Object.getOwnPropertyNames(window)));
+    for (const [name, value] of Object.entries(safeKeyCodes)) {
+        try {
+            Object.defineProperty(window, name, { value, enumerable: false, configurable: true });
+        } catch { continue; }
         // KeyEventにもVK_*を生やす (OIPF互換)
         try {
             Object.defineProperty(KeyboardEvent, name, { value, configurable: true });
@@ -837,7 +846,7 @@ declare global {
     };
 
     function dispatchKey(type: "keydown" | "keyup", name: string): boolean {
-        const keyCode = config!.keyCodes[name];
+        const keyCode = safeKeyCodes[name] ?? config!.keyCodes[name];
         if (keyCode == null) {
             return false;
         }
@@ -852,7 +861,8 @@ declare global {
 
     const handleKey = ({ name, action }: { name: string, action: string }) => {
         if ((config.refusedKeys ?? []).includes(name)) {
-            post({ type: "html5KeyUnhandled", name, refused: true });
+            // アプリへ渡さないだけで、受信機側の既定動作 (数字選局・dボタン復帰) は行う
+            post({ type: "html5KeyUnhandled", name, refused: true, fallback: true });
             return;
         }
         const group = keyToGroup.get(name);
@@ -910,7 +920,6 @@ declare global {
         app.getOwnerAIT = () => {
             return makeAITObject(config!.applications);
         };
-        const addedAreas: { permission: number[] | null, urls: string[] | null }[] = [];
         app.getApplicationBoundaryAndPermissionDescriptor = () => ({
             getCurrentBoundary() {
                 return [
@@ -920,7 +929,16 @@ declare global {
             },
             addPermissionManagedArea(pma: any) {
                 requirePermission(PERM.ADD_PERMISSION);
-                addedAreas.push({ permission: pma?.permission ?? null, urls: pma?.urls ?? null });
+                const permission = Array.isArray(pma?.permission)
+                    ? pma.permission.filter((x: any) => Number.isInteger(x)).map((x: number) => x & 0x1fff)
+                    : null;
+                const urls = Array.isArray(pma?.urls)
+                    ? pma.urls.filter((x: any) => typeof x === "string" && x.trim() !== "")
+                    : null;
+                if (permission == null || urls == null || urls.length === 0) {
+                    raise("INVALID_PARAM_ERR");
+                }
+                addedAreas.push({ permission, urls });
             },
         });
         return app;
@@ -936,7 +954,7 @@ declare global {
     const ownerApplication = makeApplication(config.app, true);
     const applicationManager = {
         getOwnerApplication(_document?: Document) {
-            return managed ? ownerApplication : null;
+            return isManagedNow() ? ownerApplication : null;
         },
         launchDataBroadcastingBrowser(startup?: any) {
             requirePermission(PERM.MISC);
@@ -951,7 +969,7 @@ declare global {
         hasCapability(query: string, ...params: string[]): boolean {
             switch (query) {
                 case "KeyGroup":
-                    return params[0] === "VCR";
+                    return params[0] in keySetGroups;
                 case "BrowserResolution":
                     return params[0] === "2K" || (config!.profile === "bs4k" && params[0] === "4K");
                 case "InputDevice":
@@ -964,7 +982,8 @@ declare global {
                     return config!.profile === "bs4k";
                 case "CASystem":
                 case "CASsystemAPI":
-                    return false;
+                    // カードID取得 (getIRDID) のみ対応。復号・鍵処理は行わない
+                    return params.length === 0 || params[0] === "5" || params[0] === "0x0005";
             }
             return false;
         },
@@ -982,7 +1001,7 @@ declare global {
     }
     const gregProxy = new Proxy([] as string[], {
         get(_target, prop) {
-            if (!managed) {
+            if (!isManagedNow()) {
                 raise("NOT_AUTHORIZED_ERR");
             }
             if (prop === "length") {
@@ -995,7 +1014,7 @@ declare global {
             return (Array.prototype as any)[prop];
         },
         set(_target, prop, value) {
-            if (!managed) {
+            if (!isManagedNow()) {
                 raise("NOT_AUTHORIZED_ERR");
             }
             const i = typeof prop === "string" ? Number(prop) : NaN;
@@ -1067,7 +1086,7 @@ declare global {
         const valid = (key: string) => /^(greg|ureg)([0-9]|[1-5][0-9]|6[0-3])$/.test(key) || /^_(common|wlocal|local)([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])$/.test(key) || key === "_prefecture" || key === "_regioncode" || key === "_zipcode";
         proto.getItem = function (this: Storage, key: string) {
             if (this === window.localStorage && reserved(String(key))) {
-                if (!managed) {
+                if (!isManagedNow()) {
                     throw new DOMException("SecurityError", "SecurityError");
                 }
                 if (!valid(String(key))) {
@@ -1084,7 +1103,7 @@ declare global {
         };
         proto.setItem = function (this: Storage, key: string, value: string) {
             if (this === window.localStorage && reserved(String(key))) {
-                if (!managed || !valid(String(key)) || key === "_prefecture" || key === "_regioncode") {
+                if (!isManagedNow() || !valid(String(key)) || key === "_prefecture" || key === "_regioncode") {
                     throw new DOMException("SecurityError", "SecurityError");
                 }
                 const r = rpc("storageSet", { key: String(key), value: String(value) });
@@ -1097,7 +1116,7 @@ declare global {
         };
         proto.removeItem = function (this: Storage, key: string) {
             if (this === window.localStorage && reserved(String(key))) {
-                if (!managed) {
+                if (!isManagedNow()) {
                     throw new DOMException("SecurityError", "SecurityError");
                 }
                 rpc("storageRemove", { key: String(key) });
@@ -1170,7 +1189,7 @@ declare global {
     }
 
     const broadcastTypes = new Set(config.broadcastObjectTypes.map(x => x.toLowerCase()));
-    type VideoState = { fullscreen: boolean, audioMute: boolean, videoSrc: string, audioSrc: string, captionSrc: string | null, captionVisible: boolean };
+    type VideoState = { fullscreen: boolean, audioMute: boolean, videoSrc: string, audioSrc: string, captionSrc: string | null, captionVisible: boolean, captionCues: ReturnType<typeof parseTtml>, captionStartedAt: number | null, captionTimer: number | null };
     const videoObjects = new Map<HTMLObjectElement, VideoState>();
     const videoMethods = new WeakMap<HTMLObjectElement, { [name: string]: (...args: any[]) => any }>();
     const currentServiceUrl = config.profile === "bs4k" ? "arib2://-1.-1.-1/-1" : "arib://-1.-1.-1/-1";
@@ -1192,6 +1211,31 @@ declare global {
         }
         return null;
     }
+    let captionOverlay: HTMLDivElement | null = null;
+    function updateCaptionOverlay(state: VideoState) {
+        if (captionOverlay == null) {
+            captionOverlay = document.createElement("div");
+            captionOverlay.style.cssText = "position:fixed;left:0;right:0;bottom:4%;text-align:center;z-index:2147483647;pointer-events:none;white-space:pre-line;font-size:32px;line-height:1.4;color:#fff;text-shadow:2px 2px 2px #000,-1px -1px 2px #000;";
+            (document.body ?? document.documentElement).appendChild(captionOverlay);
+        }
+        const render = () => {
+            if (!state.captionVisible || state.captionStartedAt == null) {
+                captionOverlay!.style.display = "none";
+                return;
+            }
+            const cue = ttmlCueAt(state.captionCues, Date.now() - state.captionStartedAt);
+            captionOverlay!.textContent = cue?.text ?? "";
+            captionOverlay!.style.display = cue == null ? "none" : "";
+        };
+        render();
+        if (state.captionTimer != null) {
+            window.clearInterval(state.captionTimer);
+            state.captionTimer = null;
+        }
+        if (state.captionVisible && state.captionCues.length > 0) {
+            state.captionTimer = window.setInterval(render, 250);
+        }
+    }
     function upgradeObject(obj: HTMLObjectElement) {
         if (videoObjects.has(obj)) {
             return;
@@ -1203,12 +1247,13 @@ declare global {
             audioSrc: param(obj, "audio_src") ?? obj.getAttribute("data") ?? currentServiceUrl,
             captionSrc: param(obj, "caption_src"),
             captionVisible: false,
+            captionCues: [],
+            captionStartedAt: null,
+            captionTimer: null,
         };
         videoObjects.set(obj, state);
         const ok = () => {
-            if (!managed || (permission & PERM.AV) === 0) {
-                raise("NOT_AUTHORIZED_ERR");
-            }
+            requirePermission(PERM.AV);
         };
         const methods: { [name: string]: (...args: any[]) => any } = {
             enableFullscreen() { ok(); state.fullscreen = true; scheduleVideoUpdate(); return true; },
@@ -1221,10 +1266,35 @@ declare global {
             getVideoSrc() { return state.videoSrc.replace(/^(arib2?):\/\/-1\.-1\.-1/, concreteServiceUrl()); },
             setAudioSrc(url: string) { ok(); state.audioSrc = String(url); scheduleVideoUpdate(); return true; },
             getAudioSrc() { return state.audioSrc.replace(/^(arib2?):\/\/-1\.-1\.-1/, concreteServiceUrl()); },
-            setCaptionSrc(url: string) { ok(); state.captionSrc = String(url); return true; },
+            setCaptionSrc(url: string) {
+                ok();
+                state.captionSrc = String(url);
+                state.captionCues = [];
+                if (/^https?:\/\//i.test(state.captionSrc)) {
+                    fetch(state.captionSrc).then(r => r.ok ? r.text() : "").then(xml => {
+                        state.captionCues = parseTtml(xml);
+                        updateCaptionOverlay(state);
+                    }).catch(() => { state.captionCues = []; });
+                }
+                return true;
+            },
             getCaptionComponentURL() { return state.captionSrc; },
-            isCaptionExistent(_url: string) { return false; },
-            setCaptionVisibility(flag: boolean) { ok(); state.captionVisible = !!flag; post({ type: "html5Caption", visible: state.captionVisible }); return true; },
+            isCaptionExistent(url: string) {
+                if (state.captionSrc == null || state.captionSrc === "") {
+                    return false;
+                }
+                return url == null || url === "" || url === state.captionSrc || state.captionCues.length > 0;
+            },
+            setCaptionVisibility(flag: boolean) {
+                ok();
+                state.captionVisible = !!flag;
+                if (state.captionVisible && state.captionStartedAt == null) {
+                    state.captionStartedAt = Date.now();
+                }
+                updateCaptionOverlay(state);
+                post({ type: "html5Caption", visible: state.captionVisible });
+                return true;
+            },
             isCaptionVisible() { return state.captionVisible; },
             addCaptionListener() { },
             removeCaptionListener() { },
@@ -1412,7 +1482,7 @@ declare global {
         const entry = [...videoObjects.entries()][0];
         const dpr = window.devicePixelRatio;
         let msg: any;
-        if (entry == null || !managed) {
+        if (entry == null || !isManagedNow()) {
             if (holeSignature !== "") {
                 cutVideoHole(null, null);
             }
@@ -1565,6 +1635,13 @@ declare global {
         post({ type: "html5Viewport", width, height });
     }
     document.addEventListener("DOMContentLoaded", () => {
+        // HTML5アプリにも角/丸/太丸のフォント割り当てを注入する
+        const fontStyle = document.createElement("style");
+        fontStyle.textContent = html5FontCss(
+            resolveFontAssignmentMode(config.fontAssignmentMode),
+            config.fontBaseUrl ?? "https://tvtdatabroadcastinghybrid.invalid/dist/",
+        );
+        (document.head ?? document.documentElement).appendChild(fontStyle);
         injectObjectStyle();
         reportViewport();
         // 背景は透過 (映像を重ねるため)
@@ -1596,7 +1673,7 @@ declare global {
             log("define failed", name, e);
         }
     };
-    if (managed) {
+    if (isManagedNow()) {
         define(Navigator.prototype, "applicationManager", applicationManager);
         define(Navigator.prototype, "receiverDevice", receiverDevice);
         // 記述例のtypo
@@ -1610,7 +1687,11 @@ declare global {
         post({ type: "html5Unload" });
     });
     notifyKeySet();
-    window.__aribHtml5 = { config, rpc, receiverDevice, applicationManager, keySet, key: (name: string) => handleKey({ name, action: "press" }) };
+    // config/rpcは公開しない (境界外ページからの裏口になるため)。
+    // デバッグ時のみキー送信だけを出す。
+    if (config.debug) {
+        window.__aribHtml5 = { key: (name: string) => handleKey({ name, action: "press" }) };
+    }
     log("runtime installed", location.href);
 })();
 
