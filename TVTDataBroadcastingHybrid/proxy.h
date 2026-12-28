@@ -40,12 +40,25 @@ namespace BroadcastSettings
         return value;
     }
 
-    // FontAssignmentMode: only "shared" (trimmed, case-insensitive) selects
-    // the shared mode; everything else is "split". This matches the
-    // trim + lower-case rule used on the TypeScript side.
+    // FontAssignmentMode: "split" (default, separate typefaces),
+    // "shared" (one typeface for everything) and "pair" (gothic separate,
+    // round and bold-round share the round typeface). Trimmed and
+    // case-insensitive; unknown values fall back to "split". This matches
+    // the trim + lower-case rule used on the TypeScript side.
+    inline std::wstring NormalizeFontAssignmentMode(const std::wstring& value)
+    {
+        auto normalized = NormalizeBroadcastSetting(value);
+        if (normalized == L"shared" || normalized == L"pair")
+        {
+            return normalized;
+        }
+        return L"split";
+    }
+
+    // Kept for compatibility with existing callers: true only for "shared".
     inline bool IsSharedFontAssignmentMode(const std::wstring& value)
     {
-        return NormalizeBroadcastSetting(value) == L"shared";
+        return NormalizeFontAssignmentMode(value) == L"shared";
     }
 
     // Boolean ini values: 1/true/yes/on and 0/false/no/off (trimmed,

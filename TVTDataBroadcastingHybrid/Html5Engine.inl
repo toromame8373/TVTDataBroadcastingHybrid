@@ -454,7 +454,7 @@ void CDataBroadcastingWV2::SendHtml5Config()
         { "residentAppVersion", residentAppVersion },
         { "browserVersion", wstrToUTF8String(NormalizeVersionPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"), L"1.0").c_str()) },
         { "eventMask", this->GetHtml5EventMask() },
-        { "fontAssignmentMode", BroadcastSettings::IsSharedFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")) ? "shared" : "split" },
+        { "fontAssignmentMode", wstrToUTF8String(BroadcastSettings::NormalizeFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")).c_str()) },
         { "fontBaseUrl", "https://tvtdatabroadcastinghybrid.invalid/dist/" },
         { "reservations", reservations },
         { "deviceIdentifiers", BuildDeviceIdentifiersJson(this->GetIniItem(L"DeviceIdentifier", L""), cardId) },
@@ -630,7 +630,7 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
         { "browserVersion", wstrToUTF8String(NormalizeVersionPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"), L"1.0").c_str()) },
         { "refusedKeys", refusedKeys },
         { "eventMask", this->GetHtml5EventMask() },
-        { "fontAssignmentMode", BroadcastSettings::IsSharedFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")) ? "shared" : "split" },
+        { "fontAssignmentMode", wstrToUTF8String(BroadcastSettings::NormalizeFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")).c_str()) },
         { "fontBaseUrl", "https://tvtdatabroadcastinghybrid.invalid/dist/" },
         { "debug", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"Html5Debug", L"0"), false) },
     };

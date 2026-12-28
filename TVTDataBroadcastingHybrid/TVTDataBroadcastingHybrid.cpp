@@ -2360,10 +2360,10 @@ void CDataBroadcastingWV2::Tune()
             baseUrl += L"&networkId=";
             baseUrl += std::to_wstring(this->currentChannel.NetworkID);
             // FontAssignmentMode: split (既定、書体を使い分ける) / shared (1書体共通)
+            // / pair (角は別、丸と太丸は丸共用)
             // フォントはBMLブラウザ生成時に決まるため、起動URLで渡す
-            baseUrl += BroadcastSettings::IsSharedFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split"))
-                ? L"&fontAssignment=shared"
-                : L"&fontAssignment=split";
+            baseUrl += L"&fontAssignment=";
+            baseUrl += BroadcastSettings::NormalizeFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split"));
             if (_wcsicmp(source.get(), baseUrl.c_str()))
             {
                 // 選局し直した場合は手動終了の抑止を持ち越さない。
