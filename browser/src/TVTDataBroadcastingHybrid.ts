@@ -114,6 +114,65 @@ const ccStatusAnimation = ccStatus.animate([{ visibility: "hidden", offset: 1 }]
     fill: "forwards",
 });
 
+// チャンネルバナー／番組案内カードのオーバーレイ。
+// 選局時や番組表からの案内表示で使う。一定時間で自動的に消える。
+const infoOverlay = document.createElement("div");
+infoOverlay.style.cssText = [
+    "position:fixed", "left:4%", "right:4%", "bottom:6%", "z-index:9999",
+    "background:rgba(16,20,28,0.88)", "color:#fff", "border-radius:12px",
+    "padding:16px 20px", "font-size:28px", "line-height:1.45",
+    "display:none", "pointer-events:none", "box-shadow:0 4px 24px rgba(0,0,0,0.5)",
+].join(";");
+document.body.append(infoOverlay);
+let infoOverlayTimer: number | undefined;
+
+function hideInfoOverlay() {
+    infoOverlay.style.display = "none";
+    infoOverlay.replaceChildren();
+    if (infoOverlayTimer != null) {
+        window.clearTimeout(infoOverlayTimer);
+        infoOverlayTimer = undefined;
+    }
+}
+
+function showInfoOverlay(build: (root: HTMLElement) => void, timeoutMs: number) {
+    hideInfoOverlay();
+    build(infoOverlay);
+    infoOverlay.style.display = "";
+    infoOverlay.style.pointerEvents = "auto";
+    infoOverlayTimer = window.setTimeout(hideInfoOverlay, timeoutMs);
+}
+
+function overlayLine(text: string, fontSize: number, bold = false): HTMLElement {
+    const div = document.createElement("div");
+    div.textContent = text;
+    div.style.fontSize = `${fontSize}px`;
+    if (bold) {
+        div.style.fontWeight = "bold";
+    }
+    return div;
+}
+
+type OverlayLink = { label: string, url: string };
+
+function appendOverlayLinks(root: HTMLElement, links: OverlayLink[] | undefined) {
+    for (const link of links ?? []) {
+        if (!link.url.startsWith("https://")) {
+            continue;
+        }
+        const anchor = document.createElement("a");
+        anchor.textContent = link.label;
+        anchor.href = "#";
+        anchor.style.cssText = "color:#8ecbff;margin-right:24px;font-size:24px";
+        anchor.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            // ページ遷移ではなくネイティブ側で既定ブラウザを開く
+            postMessage({ type: "openLink", url: link.url });
+        });
+        root.append(anchor);
+    }
+}
+
 const epg: EPG = {
     tune(originalNetworkId, transportStreamId, serviceId) {
         console.error("tune", originalNetworkId, transportStreamId, serviceId);
@@ -613,6 +672,10 @@ type FromWebViewMessage = {
 } | {
     type: "rpcResult",
     result: any,
+} | {
+    // 案内カードの配信リンクを既定ブラウザで開く
+    type: "openLink",
+    url: string,
 };
 
 bmlBrowser.addEventListener("videochanged", (evt) => {
@@ -770,6 +833,32 @@ type ToWebViewMessage = {
 } | {
     type: "launchOneSeg",
 } | {
+    // 選局時のチャンネルバナー
+    type: "channelBanner",
+    serviceName: string,
+    channelName?: string,
+    title?: string,
+    genreName?: string,
+    genreColor?: string,
+    timeRange?: string,
+    progressPercent?: number,
+    signalLabel?: string,
+    timeoutMs?: number,
+} | {
+    // 番組表からの案内カード（データ放送の案内表示に相当）
+    type: "programCard",
+    serviceName: string,
+    title: string,
+    text?: string,
+    genreName?: string,
+    genreColor?: string,
+    timeRange?: string,
+    note?: string,
+    links?: OverlayLink[],
+    timeoutMs?: number,
+} | {
+    type: "hideInfoOverlay",
+} | {
     // nativeが挿入中のB-CASカードから読み取ったカードID (16進12桁) またはnull
     type: "irdid",
     value: string | null,
@@ -840,6 +929,7 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
             player.updateTime(curPCR - 450);
         }
     } else if (data.type === "key") {
+        hideInfoOverlay();
         remoteControlStatusContainer.style.visibility = "visible";
         bmlBrowser.content.processKeyDown(data.keyCode);
         bmlBrowser.content.processKeyUp(data.keyCode);
@@ -940,6 +1030,59 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         }
     } else if (data.type === "rpc") {
         reply({ type: "rpcResult", result: handleRPC(data.method, data.params) });
+    } else if (data.type === "channelBanner") {
+        showInfoOverlay((root) => {
+            const head = overlayLine(
+                [data.serviceName, data.channelName].filter((x) => x).join("  "),
+                30, true,
+            );
+            root.append(head);
+            if (data.title) {
+                root.append(overlayLine(data.title, 34, true));
+            }
+            const meta = [data.timeRange, data.genreName, data.signalLabel ? `信号: ${data.signalLabel}` : ""]
+                .filter((x) => x).join("  ");
+            if (meta) {
+                const metaLine = overlayLine(meta, 24);
+                if (data.genreColor) {
+                    metaLine.style.borderLeft = `8px solid ${data.genreColor}`;
+                    metaLine.style.paddingLeft = "12px";
+                }
+                root.append(metaLine);
+            }
+            if (data.progressPercent != null) {
+                const barOuter = document.createElement("div");
+                barOuter.style.cssText = "height:8px;background:rgba(255,255,255,0.25);border-radius:4px;margin-top:10px";
+                const barInner = document.createElement("div");
+                const pct = Math.max(0, Math.min(100, data.progressPercent));
+                barInner.style.cssText = `height:100%;width:${pct}%;background:#8ecbff;border-radius:4px`;
+                barOuter.append(barInner);
+                root.append(barOuter);
+            }
+        }, data.timeoutMs ?? 5000);
+    } else if (data.type === "programCard") {
+        showInfoOverlay((root) => {
+            root.append(overlayLine(data.serviceName, 26, true));
+            root.append(overlayLine(data.title, 36, true));
+            const meta = [data.timeRange, data.genreName].filter((x) => x).join("  ");
+            if (meta) {
+                const metaLine = overlayLine(meta, 24);
+                if (data.genreColor) {
+                    metaLine.style.borderLeft = `8px solid ${data.genreColor}`;
+                    metaLine.style.paddingLeft = "12px";
+                }
+                root.append(metaLine);
+            }
+            if (data.text) {
+                root.append(overlayLine(data.text.slice(0, 300), 24));
+            }
+            if (data.note) {
+                root.append(overlayLine(data.note, 22));
+            }
+            appendOverlayLinks(root, data.links);
+        }, data.timeoutMs ?? 15000);
+    } else if (data.type === "hideInfoOverlay") {
+        hideInfoOverlay();
     } else if (data.type === "launchOneSeg") {
         oneSegLaunched = true;
         browserElement.style.visibility = "visible";
