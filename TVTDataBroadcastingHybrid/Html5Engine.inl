@@ -411,6 +411,7 @@ nlohmann::json CDataBroadcastingWV2::ReceiverSettingsJson()
         { "accessibilityCaptionScale", BroadcastSettings::ParseAccessibilityCaptionScale(this->GetIniItem(L"AccessibilityCaptionScale", L"100")) },
         { "accessibilityHighContrast", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"AccessibilityHighContrast", L"0"), false) },
         { "epgUserAgent", wstrToUTF8String(this->BuildUserAgent("epg", Html5BaseUserAgentStorage()).c_str()) },
+        { "recordingBackend", this->RecordingBackendIsEdcb() ? "edcb" : "internal" },
     };
 }
 
@@ -2060,6 +2061,8 @@ void CDataBroadcastingWV2::ApplyHtml5Video()
 
 #include <chrono>
 #include <cctype>
+#include <cstdio>
+#include <ctime>
 #include <cstring>
 
 static long long UnixMillisNow()
@@ -2075,6 +2078,8 @@ static long long ReservationIntField(const nlohmann::json& r, const char* key)
     return r.is_object() && r.contains(key) && r[key].is_number_integer()
         ? r[key].get<long long>() : 0;
 }
+
+static std::string ReservationEdcbKey(const nlohmann::json& r);
 
 static bool ValidReservation(const nlohmann::json& r)
 {
@@ -2171,9 +2176,509 @@ void CDataBroadcastingWV2::ReplaceReservations(const nlohmann::json& value)
     }
     {
         std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        // ブラウザ側の正規化でEDCB渡し状態が落ちても二重登録しないよう、
+        // 同じ回の既存状態を引き継ぐ。
+        for (auto&& r : next)
+        {
+            if (r.value("kind", std::string()) != "record"
+                || r.contains("edcbDispatchKey"))
+            {
+                continue;
+            }
+            for (auto&& old : this->reservations)
+            {
+                if (old.is_object() && old.contains("edcbDispatchKey")
+                    && ReservationEdcbKey(old) == ReservationEdcbKey(r)
+                    && !ReservationEdcbKey(r).empty())
+                {
+                    for (const char* key : { "edcbStatus", "edcbDispatchKey",
+                            "edcbError", "edcbDispatchedAtUnixMillis",
+                            "edcbLastAttemptUnixMillis", "edcbAttempts" })
+                    {
+                        if (old.contains(key))
+                        {
+                            r[key] = old[key];
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         this->reservations = next;
     }
     this->SaveReservations();
+    this->DispatchRecordReservationsToEdcb();
+}
+
+
+// ---------------------------------------------------------------
+// 録画予約のEDCBへの受け渡し。
+// チューナー管理と録画実行はEDCB (EpgTimerSrv) 側のバックグラウンドに
+// 任せ、プラグインは予約を渡すだけにする。視聴予約は従来どおり。
+// RecordingBackend=internal を明示した場合だけ従来のTVTest録画を使う。
+// EDCBへ渡せなかった場合に勝手に内部録画へ切り替えることはしない
+// (EdcbFallbackToInternal=1 の明示時のみ、開始時刻に内部録画で代替)。
+// ---------------------------------------------------------------
+
+bool CDataBroadcastingWV2::RecordingBackendIsEdcb()
+{
+    auto value = BroadcastSettings::NormalizeBroadcastSetting(
+        this->GetIniItem(L"RecordingBackend", L"edcb"));
+    return value != L"internal";
+}
+
+bool CDataBroadcastingWV2::EdcbFallbackToInternal()
+{
+    return BroadcastSettings::ParseBroadcastBool(
+        this->GetIniItem(L"EdcbFallbackToInternal", L"0"), false);
+}
+
+// 渡す1回分を特定するキー (ブラウザ側 edcbDispatchKey と同じ形式)。
+static std::string ReservationEdcbKey(const nlohmann::json& r)
+{
+    long long start = ReservationIntField(r, "startTimeUnixMillis");
+    if (r.value("kind", std::string()) != "record" || start <= 0)
+    {
+        return std::string();
+    }
+    long long duration = ReservationIntField(r, "durationSeconds");
+    if (duration <= 0)
+    {
+        duration = 3 * 60 * 60;
+    }
+    long long eventId = r.contains("eventId") && r["eventId"].is_number_integer()
+        ? r["eventId"].get<long long>() : -1;
+    return std::to_string(ReservationIntField(r, "originalNetworkId")) + ":"
+        + std::to_string(ReservationIntField(r, "transportStreamId")) + ":"
+        + std::to_string(ReservationIntField(r, "serviceId")) + ":"
+        + (eventId >= 0 ? std::to_string(eventId) : std::string()) + ":"
+        + (r.value("timed", false) ? "timed" : "") + ":"
+        + std::to_string(start) + ":" + std::to_string(duration);
+}
+
+namespace {
+
+struct EdcbClientSettings
+{
+    std::wstring host = L"127.0.0.1";
+    int port = 4510;
+    int timeoutMs = 15000;
+};
+
+bool EdcbSendAll(SOCKET sock, const uint8_t* data, size_t size)
+{
+    while (size > 0)
+    {
+        int n = send(sock, (const char*)data, (int)size, 0);
+        if (n <= 0)
+        {
+            return false;
+        }
+        data += n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
+bool EdcbRecvAll(SOCKET sock, uint8_t* data, size_t size)
+{
+    while (size > 0)
+    {
+        int n = recv(sock, (char*)data, (int)size, 0);
+        if (n <= 0)
+        {
+            return false;
+        }
+        data += n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
+// CtrlCmdの1往復 (接続ごとに新規接続)。失敗理由をerrorへ返す。
+bool EdcbRoundTrip(const EdcbClientSettings& settings,
+    const std::vector<uint8_t>& request, std::vector<uint8_t>& response,
+    std::wstring& error)
+{
+    WSADATA wsa = {};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+    {
+        error = L"Winsock初期化失敗";
+        return false;
+    }
+    struct WsaCleanup { ~WsaCleanup() { WSACleanup(); } } cleanup;
+    std::string host = wstrToUTF8String(settings.host.c_str());
+    char port[16];
+    snprintf(port, sizeof(port), "%d", settings.port);
+    addrinfo hints = {};
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    addrinfo* result = nullptr;
+    if (getaddrinfo(host.c_str(), port, &hints, &result) != 0)
+    {
+        error = L"EDCB接続先を解決できません: " + settings.host;
+        return false;
+    }
+    SOCKET sock = INVALID_SOCKET;
+    for (addrinfo* ai = result; ai && sock == INVALID_SOCKET; ai = ai->ai_next)
+    {
+        SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET)
+        {
+            continue;
+        }
+        u_long nonBlock = 1;
+        ioctlsocket(s, FIONBIO, &nonBlock);
+        bool connected = connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0;
+        if (!connected && WSAGetLastError() == WSAEWOULDBLOCK)
+        {
+            fd_set wmask;
+            FD_ZERO(&wmask);
+            FD_SET(s, &wmask);
+            timeval tv{ settings.timeoutMs / 1000, (settings.timeoutMs % 1000) * 1000 };
+            connected = select(0, nullptr, &wmask, nullptr, &tv) == 1;
+        }
+        if (connected)
+        {
+            u_long block = 0;
+            ioctlsocket(s, FIONBIO, &block);
+            DWORD timeout = (DWORD)settings.timeoutMs;
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+            sock = s;
+        }
+        else
+        {
+            closesocket(s);
+        }
+    }
+    freeaddrinfo(result);
+    if (sock == INVALID_SOCKET)
+    {
+        error = L"EDCBへ接続できません (" + settings.host + L":"
+            + std::to_wstring(settings.port)
+            + L")。EpgTimerSrvのネットワーク接続許可とIPを確認してください";
+        return false;
+    }
+    struct SockClose { SOCKET s; ~SockClose() { closesocket(s); } } closer{ sock };
+    if (!EdcbSendAll(sock, request.data(), request.size()))
+    {
+        error = L"EDCBへの送信に失敗しました";
+        return false;
+    }
+    uint8_t head[8];
+    if (!EdcbRecvAll(sock, head, sizeof(head)))
+    {
+        error = L"EDCBから応答がありません (タイムアウトまたは切断)";
+        return false;
+    }
+    uint32_t param = 0, dataSize = 0;
+    edcbcore::ParseResponseHeader(head, &param, &dataSize);
+    if (dataSize > 64u * 1024u * 1024u)
+    {
+        error = L"EDCB応答が異常です";
+        return false;
+    }
+    response.assign(dataSize, 0);
+    if (dataSize > 0 && !EdcbRecvAll(sock, response.data(), dataSize))
+    {
+        error = L"EDCB応答の受信に失敗しました";
+        return false;
+    }
+    if (param != edcbcore::kCmdSuccess)
+    {
+        error = L"EDCBが予約を受け付けませんでした (応答コード "
+            + std::to_wstring(param) + L")";
+        return false;
+    }
+    return true;
+}
+
+// Unixミリ秒をJST壁時計のSysTimeへ (EDCBの開始時刻はJST)。
+edcbcore::SysTime UnixMillisToJstSysTime(long long unixMillis)
+{
+    long long jst = unixMillis + 9LL * 3600 * 1000;
+    std::time_t seconds = (std::time_t)(jst / 1000);
+    std::tm tm = {};
+    gmtime_s(&tm, &seconds);
+    edcbcore::SysTime t;
+    t.year = (uint16_t)(tm.tm_year + 1900);
+    t.month = (uint16_t)(tm.tm_mon + 1);
+    t.dayOfWeek = (uint16_t)tm.tm_wday;
+    t.day = (uint16_t)tm.tm_mday;
+    t.hour = (uint16_t)tm.tm_hour;
+    t.minute = (uint16_t)tm.tm_min;
+    t.second = (uint16_t)tm.tm_sec;
+    t.milliseconds = (uint16_t)(jst % 1000);
+    return t;
+}
+
+} // namespace
+
+void CDataBroadcastingWV2::DispatchRecordReservationsToEdcb()
+{
+    if (!this->RecordingBackendIsEdcb() || this->edcbDispatchRunning.exchange(true))
+    {
+        return;
+    }
+    this->LoadReservations();
+    auto now = UnixMillisNow();
+    struct Job
+    {
+        std::string key;
+        edcbcore::Reserve reserve;
+        std::wstring title;
+    };
+    std::vector<Job> jobs;
+    bool stateChanged = false;
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        for (auto&& r : this->reservations)
+        {
+            if (!r.is_object() || r.value("kind", std::string()) != "record")
+            {
+                continue;
+            }
+            long long start = ReservationIntField(r, "startTimeUnixMillis");
+            if (start <= 0)
+            {
+                // シリーズの次回未確定・開始不明は、確定してから渡す。
+                continue;
+            }
+            long long duration = ReservationIntField(r, "durationSeconds");
+            if (duration <= 0)
+            {
+                duration = 3 * 60 * 60;
+            }
+            if (start + duration * 1000 <= now)
+            {
+                continue;
+            }
+            std::string key = ReservationEdcbKey(r);
+            std::string dispatchedKey = r.value("edcbDispatchKey", std::string());
+            std::string status = r.value("edcbStatus", std::string());
+            if (dispatchedKey == key && (status == "dispatched" || status == "stale"))
+            {
+                continue;
+            }
+            if (!dispatchedKey.empty() && dispatchedKey != key && status == "dispatched")
+            {
+                // 渡した後に時刻が動いた場合。二重登録を避けて自動では
+                // 渡し直さず、staleとして見える形にする。シリーズの次回
+                // (開始が前回より後) は新しい回として渡す。
+                long long dispatchedStart = 0;
+                {
+                    auto pos = dispatchedKey.rfind(':');
+                    auto pos2 = pos == std::string::npos
+                        ? pos : dispatchedKey.rfind(':', pos - 1);
+                    if (pos2 != std::string::npos)
+                    {
+                        try { dispatchedStart = std::stoll(dispatchedKey.substr(pos2 + 1, pos - pos2 - 1)); }
+                        catch (...) {}
+                    }
+                }
+                bool seriesNext = IsSeriesReservation(r) && dispatchedStart > 0
+                    && start > dispatchedStart;
+                if (!seriesNext)
+                {
+                    if (status != "stale")
+                    {
+                        r["edcbStatus"] = "stale";
+                        r["edcbError"] = "開始・長さが変わりました。EDCB側は旧時刻のままです";
+                        stateChanged = true;
+                        this->m_pApp->AddLog(
+                            L"EDCBへ渡し済みの録画予約の開始・長さが変わりました。EDCB側は旧時刻のままです。",
+                            TVTest::LOG_TYPE_WARNING);
+                    }
+                    continue;
+                }
+            }
+            // 失敗直後の連続再試行を避ける (開始が近い場合は短く)。
+            long long lastAttempt = ReservationIntField(r, "edcbLastAttemptUnixMillis");
+            long long attempts = ReservationIntField(r, "edcbAttempts");
+            if (lastAttempt > 0 && status == "failed")
+            {
+                long long waitMs = start - now < 10 * 60 * 1000
+                    ? 30 * 1000
+                    : std::min<long long>(60 * 1000 * std::max<long long>(attempts, 1), 15 * 60 * 1000);
+                if (now - lastAttempt < waitMs)
+                {
+                    continue;
+                }
+            }
+            Job job;
+            job.key = key;
+            job.reserve.startTime = UnixMillisToJstSysTime(start);
+            job.reserve.startTimeEpg = job.reserve.startTime;
+            job.reserve.durationSecond = (uint32_t)duration;
+            job.reserve.originalNetworkID = (uint16_t)ReservationIntField(r, "originalNetworkId");
+            job.reserve.transportStreamID = (uint16_t)ReservationIntField(r, "transportStreamId");
+            job.reserve.serviceID = (uint16_t)ReservationIntField(r, "serviceId");
+            long long eventId = r.contains("eventId") && r["eventId"].is_number_integer()
+                ? r["eventId"].get<long long>() : 0;
+            job.reserve.eventID = eventId > 0 && eventId <= 0xffff ? (uint16_t)eventId : 0;
+            auto title = r.value("title", std::string());
+            if (!title.empty())
+            {
+                job.title = utf8StrToWString(title.c_str());
+            }
+            jobs.push_back(std::move(job));
+            if (status.empty())
+            {
+                r["edcbStatus"] = "pending";
+                stateChanged = true;
+            }
+        }
+    }
+    if (stateChanged)
+    {
+        this->SaveReservations();
+    }
+    if (jobs.empty())
+    {
+        this->edcbDispatchRunning = false;
+        return;
+    }
+    // 番組名・局名・概要はTVTest APIで引く (呼び出しスレッド側)。
+    for (auto&& job : jobs)
+    {
+        if (job.reserve.eventID != 0)
+        {
+            TVTest::EpgEventQueryInfo query = {};
+            query.NetworkID = job.reserve.originalNetworkID;
+            query.TransportStreamID = job.reserve.transportStreamID;
+            query.ServiceID = job.reserve.serviceID;
+            query.Type = TVTest::EPG_EVENT_QUERY_EVENTID;
+            query.EventID = job.reserve.eventID;
+            if (auto* event = this->m_pApp->GetEpgEventInfo(&query))
+            {
+                if (job.title.empty() && event->pszEventName)
+                {
+                    job.title = event->pszEventName;
+                }
+                if (event->pszEventText)
+                {
+                    job.reserve.comment = event->pszEventText;
+                }
+                this->m_pApp->FreeEpgEventInfo(event);
+            }
+        }
+        int numSpace = 0;
+        this->m_pApp->GetTuningSpace(&numSpace);
+        for (int space = 0; space < numSpace && job.reserve.stationName.empty(); space++)
+        {
+            for (int channel = 0; ; channel++)
+            {
+                TVTest::ChannelInfo channelInfo = {};
+                channelInfo.Size = sizeof(channelInfo);
+                if (!this->m_pApp->GetChannelInfo(space, channel, &channelInfo))
+                {
+                    break;
+                }
+                if (channelInfo.NetworkID == job.reserve.originalNetworkID
+                    && channelInfo.TransportStreamID == job.reserve.transportStreamID
+                    && channelInfo.ServiceID == job.reserve.serviceID)
+                {
+                    job.reserve.stationName = channelInfo.szChannelName;
+                    break;
+                }
+            }
+        }
+        if (job.title.empty())
+        {
+            job.title = job.reserve.stationName.empty()
+                ? L"録画予約" : job.reserve.stationName + L" 録画予約";
+        }
+        job.reserve.title = job.title;
+    }
+    EdcbClientSettings settings;
+    settings.host = BroadcastSettings::TrimBroadcastSetting(
+        this->GetIniItem(L"EdcbHost", L"127.0.0.1"));
+    if (settings.host.empty())
+    {
+        settings.host = L"127.0.0.1";
+    }
+    settings.port = this->GetIniItem(L"EdcbPort", 4510);
+    if (settings.port <= 0 || settings.port > 65535)
+    {
+        settings.port = 4510;
+    }
+    settings.timeoutMs = this->GetIniItem(L"EdcbTimeoutMs", 15000);
+    settings.timeoutMs = std::clamp(settings.timeoutMs, 1000, 120000);
+    if (this->edcbDispatchThread.joinable())
+    {
+        this->edcbDispatchThread.join();
+    }
+    this->edcbDispatchThread = std::thread([this, settings, jobs = std::move(jobs)]() mutable {
+        for (auto&& job : jobs)
+        {
+            std::wstring error;
+            std::vector<uint8_t> response;
+            edcbcore::Reserve reserve;
+            bool ok = EdcbRoundTrip(settings,
+                    edcbcore::BuildGetDefaultReserveRequest(), response, error)
+                && edcbcore::ParseReserveResponse(response.data(), response.size(), &reserve);
+            if (ok)
+            {
+                // サーバーの既定予約 (録画フォルダ・マージン等のプリセット)
+                // を土台に、番組の項目だけを入れて追加する。
+                auto preset = reserve.recSetting;
+                reserve = job.reserve;
+                reserve.recSetting = preset;
+                reserve.reserveID = 0;
+                reserve.overlapMode = 0;
+                reserve.reserveStatus = 0;
+                reserve.recFileNameList.clear();
+                response.clear();
+                ok = EdcbRoundTrip(settings,
+                    edcbcore::BuildAddReserveRequest(reserve), response, error);
+            }
+            else if (error.empty())
+            {
+                error = L"EDCB応答を解釈できませんでした";
+            }
+            auto attemptedAt = UnixMillisNow();
+            {
+                std::lock_guard<std::mutex> lock(this->reservationsMutex);
+                for (auto&& r : this->reservations)
+                {
+                    if (!r.is_object() || ReservationEdcbKey(r) != job.key)
+                    {
+                        continue;
+                    }
+                    r["edcbLastAttemptUnixMillis"] = attemptedAt;
+                    r["edcbAttempts"] = ReservationIntField(r, "edcbAttempts") + 1;
+                    if (ok)
+                    {
+                        r["edcbStatus"] = "dispatched";
+                        r["edcbDispatchKey"] = job.key;
+                        r["edcbDispatchedAtUnixMillis"] = attemptedAt;
+                        r.erase("edcbError");
+                    }
+                    else
+                    {
+                        r["edcbStatus"] = "failed";
+                        r["edcbError"] = wstrToUTF8String(error.c_str());
+                    }
+                    break;
+                }
+            }
+            this->SaveReservations();
+            if (ok)
+            {
+                this->m_pApp->AddLog(
+                    (L"録画予約をEDCBへ渡しました: " + job.title).c_str(),
+                    TVTest::LOG_TYPE_INFORMATION);
+            }
+            else
+            {
+                this->m_pApp->AddLog(
+                    (L"録画予約をEDCBへ渡せませんでした: " + job.title + L" / " + error).c_str(),
+                    TVTest::LOG_TYPE_ERROR);
+            }
+        }
+        this->edcbDispatchRunning = false;
+    });
 }
 
 void CDataBroadcastingWV2::CheckReservations()
@@ -2186,6 +2691,9 @@ void CDataBroadcastingWV2::CheckReservations()
     // 時刻指定予約 (timed) は時刻そのものが指定なので追随対象外で、
     // 従来どおり開始時刻で実行される。
     this->FollowReservationChanges();
+    // 録画予約は開始を待たず、確定した時点でEDCBへ渡す。
+    // シリーズ予約も次回が確定するたびにここで渡される。
+    this->DispatchRecordReservationsToEdcb();
     auto now = UnixMillisNow();
     std::vector<nlohmann::json> due;
     bool changed = false;
@@ -2214,6 +2722,9 @@ void CDataBroadcastingWV2::CheckReservations()
                     auto next = r;
                     next["startTimeUnixMillis"] = nullptr;
                     next["eventId"] = nullptr;
+                    // 次回待ちに戻す。渡し済みキーだけ残して二重登録を防ぐ。
+                    next.erase("edcbStatus");
+                    next.erase("edcbError");
                     kept.push_back(next);
                 }
                 continue;
@@ -2226,13 +2737,38 @@ void CDataBroadcastingWV2::CheckReservations()
     {
         this->SaveReservations();
     }
+    bool edcbBackend = this->RecordingBackendIsEdcb();
     for (auto&& r : due)
     {
+        bool isRecord = r.value("kind", std::string()) == "record";
+        if (isRecord && edcbBackend)
+        {
+            // 録画はEDCB側が実行する。TVTest側では選局も録画開始もしない。
+            bool dispatched = r.value("edcbStatus", std::string()) == "dispatched"
+                && r.value("edcbDispatchKey", std::string()) == ReservationEdcbKey(r);
+            if (dispatched)
+            {
+                continue;
+            }
+            if (!this->EdcbFallbackToInternal())
+            {
+                auto error = r.value("edcbError", std::string());
+                this->m_pApp->AddLog(
+                    (L"録画予約をEDCBへ渡せないまま開始時刻になりました。内部録画へは切り替えません。"
+                        + (error.empty() ? std::wstring()
+                            : L" / " + utf8StrToWString(error.c_str()))).c_str(),
+                    TVTest::LOG_TYPE_ERROR);
+                continue;
+            }
+            this->m_pApp->AddLog(
+                L"録画予約をEDCBへ渡せなかったため、ini指定により内部録画で代替します。",
+                TVTest::LOG_TYPE_WARNING);
+        }
         this->TuneToService(
             r.value("originalNetworkId", 0),
             r.value("transportStreamId", 0),
             r.value("serviceId", 0));
-        if (r.value("kind", std::string()) == "record")
+        if (isRecord)
         {
             TVTest::RecordStatusInfo status = {};
             status.Size = sizeof(status);
@@ -3779,6 +4315,16 @@ nlohmann::json CDataBroadcastingWV2::ReservationsJson()
             continue;
         }
         nlohmann::json item = reservation;
+        if (item.value("kind", std::string()) == "record")
+        {
+            bool edcb = this->RecordingBackendIsEdcb();
+            item["recordingBackend"] = edcb ? "edcb" : "internal";
+            if (edcb && !item.contains("edcbStatus"))
+            {
+                item["edcbStatus"] = ReservationIntField(item, "startTimeUnixMillis") > 0
+                    ? "pending" : "awaiting-next";
+            }
+        }
         if (item.value("timed", false))
         {
             long long start = ReservationIntField(item, "startTimeUnixMillis");
@@ -4020,6 +4566,16 @@ void CDataBroadcastingWV2::ShowReservationList()
         if (item.value("timed", false))
         {
             line += " (時刻指定)";
+        }
+        if (item.value("kind", std::string()) == "record"
+            && item.value("recordingBackend", std::string()) == "edcb")
+        {
+            auto edcbStatus = item.value("edcbStatus", std::string());
+            line += edcbStatus == "dispatched" ? " [EDCB渡し済み]"
+                : edcbStatus == "failed" ? " [EDCB失敗]"
+                : edcbStatus == "stale" ? " [EDCB要確認]"
+                : edcbStatus == "awaiting-next" ? " [EDCB次回待ち]"
+                : " [EDCB未送信]";
         }
         lines.push_back(line);
     }
@@ -4600,6 +5156,14 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
             {
                 throw std::runtime_error(error);
             }
+            bool edcbRecord = reservation.value("kind", std::string()) == "record"
+                && this->RecordingBackendIsEdcb();
+            if (edcbRecord)
+            {
+                // 実際の送信はタイマー側 (TVTest APIで番組名等を引くため)。
+                // ここでは未送信として登録し、状態は一覧APIで確認できる。
+                reservation["edcbStatus"] = "pending";
+            }
             this->LoadReservations();
             nlohmann::json conflicts;
             bool full = false;
@@ -4628,6 +5192,7 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
                     { "ok", true },
                     { "reservation", reservation },
                     { "conflicts", conflicts },
+                    { "recordingBackend", edcbRecord ? "edcb" : "internal" },
                 });
             }
         }

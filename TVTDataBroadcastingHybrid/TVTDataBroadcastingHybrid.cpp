@@ -11,6 +11,7 @@
 #include "proxy.h"
 #include "InputDialog.h"
 #include "OneSeg.h"
+#include "EdcbCore.h"
 #include <shellapi.h>
 #include <psapi.h>
 #include <map>
@@ -577,6 +578,15 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     void SaveReservations();
     void ReplaceReservations(const nlohmann::json& value);
     void CheckReservations();
+    // 録画予約の渡し先。既定はEDCB (チューナー管理・録画実行はEDCB側)。
+    // RecordingBackend=internal の明示時だけ従来のTVTest録画を使う。
+    bool RecordingBackendIsEdcb();
+    bool EdcbFallbackToInternal();
+    // 未送信の録画予約をEDCBへ渡す (別スレッド、UIを止めない)。
+    // シリーズ予約は次回放送が確定 (開始時刻が入る) するたびに渡す。
+    void DispatchRecordReservationsToEdcb();
+    std::atomic<bool> edcbDispatchRunning{ false };
+    std::thread edcbDispatchThread;
     // 既存予約の開始・長さをEPGの変更 (延長・繰り下げ等) に追随させる。
     // 新規の自動予約はしない。時刻指定予約 (timed) は対象外。
     void FollowReservationChanges();
@@ -2130,6 +2140,10 @@ void CDataBroadcastingWV2::Disable(bool finalize)
     if (this->cardIdThread.joinable())
     {
         this->cardIdThread.join();
+    }
+    if (this->edcbDispatchThread.joinable())
+    {
+        this->edcbDispatchThread.join();
     }
     {
         std::lock_guard<std::mutex> lock(this->cardIdMutex);
