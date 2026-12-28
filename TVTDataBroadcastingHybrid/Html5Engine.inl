@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <stdexcept>
 
 static const wchar_t* HTML5_RPC_URL = L"https://tvtdatabroadcastinghybrid-api.invalid/html5rpc";
 
@@ -2173,6 +2174,10 @@ void CDataBroadcastingWV2::CheckReservations()
         [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
         [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
     this->LoadReservations();
+    // 実行判定の前に、EPG側で開始・長さが変わった既存予約を追随させる。
+    // 時刻指定予約 (timed) は時刻そのものが指定なので追随対象外で、
+    // 従来どおり開始時刻で実行される。
+    this->FollowReservationChanges();
     auto now = UnixMillisNow();
     std::vector<nlohmann::json> due;
     bool changed = false;
@@ -3147,6 +3152,186 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
     }
 }
 
+// 予約の自動延長・時間変更追随。
+// eventIdとサービス (originalNetworkId/transportStreamId/serviceId) が
+// EPGと一致する既存予約だけ、開始時刻と長さをEPGに合わせる。
+// 新規予約の自動作成はしない。ReservationFollowChanges=0で無効。
+// 延長の上限は元の長さ+2時間。開始を大きく過去へは動かさない
+// (既に始まっている番組へ寄せる場合も5分前まで)。
+void CDataBroadcastingWV2::FollowReservationChanges()
+{
+    if (!BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"ReservationFollowChanges", L"1"), true))
+    {
+        return;
+    }
+    ULONGLONG tick = GetTickCount64();
+    if (this->lastReservationFollowTick != 0 && tick - this->lastReservationFollowTick < 30000)
+    {
+        return;
+    }
+    this->lastReservationFollowTick = tick;
+    this->LoadReservations();
+    nlohmann::json snapshot;
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        snapshot = this->reservations;
+    }
+    if (!snapshot.is_array() || snapshot.empty())
+    {
+        return;
+    }
+    // EPG問い合わせが空振りした場合の材料 (現在サービスのキャッシュ)。
+    nlohmann::json cache;
+    nlohmann::json receiver;
+    {
+        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+        cache = this->epgCache;
+        receiver = this->receiverSnapshot;
+    }
+    auto now = UnixMillisNow();
+    struct Update { size_t index; long long oldStart; long long newStart; long long newDuration; };
+    std::vector<Update> updates;
+    for (size_t i = 0; i < snapshot.size(); i++)
+    {
+        auto&& r = snapshot[i];
+        if (!r.is_object() || r.value("timed", false) || IsSeriesReservation(r))
+        {
+            continue;
+        }
+        if (!r.contains("eventId") || !r["eventId"].is_number_integer()
+            || !r.contains("startTimeUnixMillis") || !r["startTimeUnixMillis"].is_number_integer())
+        {
+            continue;
+        }
+        long long eventId = r["eventId"].get<long long>();
+        long long oldStart = r["startTimeUnixMillis"].get<long long>();
+        long long oldDuration = r.value("durationSeconds", 0LL);
+        if (eventId < 0 || eventId > 0xffff || oldStart <= 0
+            || oldStart < now - 10 * 60 * 1000)
+        {
+            // 実行済み・失効間近の予約は追随しない。
+            continue;
+        }
+        long long epgStart = 0;
+        long long epgDuration = 0;
+        TVTest::EpgEventQueryInfo query = {};
+        query.NetworkID = (WORD)r.value("originalNetworkId", 0);
+        query.TransportStreamID = (WORD)r.value("transportStreamId", 0);
+        query.ServiceID = (WORD)r.value("serviceId", 0);
+        query.Type = TVTest::EPG_EVENT_QUERY_EVENTID;
+        query.EventID = (WORD)eventId;
+        if (auto* event = this->m_pApp->GetEpgEventInfo(&query))
+        {
+            if ((long long)event->EventID == eventId)
+            {
+                epgStart = EpgTimeToUnixMillis(event->StartTime);
+                epgDuration = (long long)event->Duration;
+            }
+            this->m_pApp->FreeEpgEventInfo(event);
+        }
+        if (epgStart <= 0
+            && receiver.value("originalNetworkId", -1) == r.value("originalNetworkId", -2)
+            && receiver.value("transportStreamId", -1) == r.value("transportStreamId", -2)
+            && receiver.value("serviceId", -1) == r.value("serviceId", -2))
+        {
+            for (auto&& program : cache)
+            {
+                if (program.value("eventId", -2LL) == eventId)
+                {
+                    epgStart = program.value("startTimeUnixMillis", 0LL);
+                    epgDuration = program.value("durationSeconds", 0LL);
+                    break;
+                }
+            }
+            if (epgStart <= 0)
+            {
+                for (const char* key : { "currentProgram", "nextProgram" })
+                {
+                    auto program = receiver.value(key, nlohmann::json(nullptr));
+                    if (program.is_object() && program.value("eventId", -2LL) == eventId)
+                    {
+                        epgStart = program.value("startTimeUnixMillis", 0LL);
+                        epgDuration = program.value("durationSeconds", 0LL);
+                        break;
+                    }
+                }
+            }
+        }
+        if (epgStart <= 0)
+        {
+            continue;
+        }
+        long long newStart = epgStart;
+        // 開始を大きく過去へ動かさない。繰り上がって既に始まっている
+        // 場合でも、実行判定が拾える範囲 (5分前) までしか寄せない。
+        if (newStart < oldStart && newStart < now - 5 * 60 * 1000)
+        {
+            newStart = now - 5 * 60 * 1000;
+            if (newStart > oldStart)
+            {
+                newStart = oldStart;
+            }
+        }
+        long long newDuration = oldDuration;
+        if (epgDuration > 0)
+        {
+            // 終了時刻をEPGに合わせ、開始を寄せた分は長さで吸収する。
+            newDuration = (epgStart + epgDuration * 1000 - newStart) / 1000;
+            if (oldDuration > 0 && newDuration > oldDuration + 2 * 60 * 60)
+            {
+                // 自動延長の上限は2時間。
+                newDuration = oldDuration + 2 * 60 * 60;
+            }
+            if (newDuration < 60)
+            {
+                newDuration = oldDuration > 0 ? oldDuration : 60;
+            }
+        }
+        if (newStart != oldStart || newDuration != oldDuration)
+        {
+            updates.push_back({ i, oldStart, newStart, newDuration });
+        }
+    }
+    if (updates.empty())
+    {
+        return;
+    }
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        for (auto&& update : updates)
+        {
+            if (update.index >= this->reservations.size())
+            {
+                continue;
+            }
+            auto&& r = this->reservations[update.index];
+            // 問い合わせ中に置換・追加されていたら触らない。
+            if (!r.is_object() || r.value("timed", false)
+                || r.value("startTimeUnixMillis", 0LL) != update.oldStart)
+            {
+                continue;
+            }
+            long long expire = r.value("expireTimeUnixMillis", 0LL);
+            r["startTimeUnixMillis"] = update.newStart;
+            if (update.newDuration > 0)
+            {
+                r["durationSeconds"] = update.newDuration;
+            }
+            if (expire > update.oldStart)
+            {
+                r["expireTimeUnixMillis"] = expire + (update.newStart - update.oldStart);
+            }
+            changed = true;
+        }
+    }
+    if (changed)
+    {
+        this->SaveReservations();
+        this->m_pApp->AddLog(L"予約の開始・長さをEPGの変更に追随させました。", TVTest::LOG_TYPE_INFORMATION);
+    }
+}
+
 nlohmann::json CDataBroadcastingWV2::ReceiverSnapshot()
 {
     std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
@@ -3574,6 +3759,16 @@ nlohmann::json CDataBroadcastingWV2::ReservationsJson()
             continue;
         }
         nlohmann::json item = reservation;
+        if (item.value("timed", false))
+        {
+            long long start = item.value("startTimeUnixMillis", 0LL);
+            long long duration = item.value("durationSeconds", 0LL);
+            if (start > 0)
+            {
+                item["timeRange"] = FormatClockJst(start) + "–"
+                    + FormatClockJst(start + duration * 1000);
+            }
+        }
         int eventId = item.value("eventId", -1);
         for (auto&& program : cache)
         {
@@ -3796,6 +3991,10 @@ void CDataBroadcastingWV2::ShowReservationList()
         if (item.value("series", false))
         {
             line += " (シリーズ)";
+        }
+        if (item.value("timed", false))
+        {
+            line += " (時刻指定)";
         }
         lines.push_back(line);
     }
@@ -4101,6 +4300,12 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         SendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
             + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
     };
+    auto sendJsonStatus = [client](const char* status, const nlohmann::json& json) {
+        auto payload = json.dump();
+        SendAll(client, std::string("HTTP/1.1 ") + status
+            + "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+            + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
+    };
     if (method == "GET" && path == "/companion/status")
     {
         sendJson(this->CompanionStatus());
@@ -4212,6 +4417,111 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         else
         {
             SendAll(client, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    }
+    else if (method == "POST" && path == "/companion/reservations/timed")
+    {
+        // 時刻指定予約。認証は他のcompanion APIと同じ (トークン必須時は
+        // 上の共通チェックで弾かれる)。番組 (eventId) ではなく時刻で
+        // 実行し、EPG変更への追随はしない (timed=trueで保持)。
+        try
+        {
+            auto requestJson = nlohmann::json::parse(body);
+            if (!requestJson.is_object())
+            {
+                throw std::runtime_error("body must be an object");
+            }
+            // サービス指定は平坦なキーでも service オブジェクトでも受ける。
+            auto service = requestJson.value("service", nlohmann::json::object());
+            if (!service.is_object())
+            {
+                throw std::runtime_error("service must be an object");
+            }
+            auto intField = [&requestJson, &service](const char* key) -> long long {
+                const nlohmann::json* source = nullptr;
+                if (requestJson.contains(key))
+                {
+                    source = &requestJson;
+                }
+                else if (service.contains(key))
+                {
+                    source = &service;
+                }
+                if (!source || !(*source)[key].is_number_integer())
+                {
+                    throw std::runtime_error(std::string(key) + " must be an integer");
+                }
+                return (*source)[key].get<long long>();
+            };
+            nlohmann::json reservation = {
+                { "kind", requestJson.value("kind", std::string()) },
+                { "originalNetworkId", intField("originalNetworkId") },
+                { "transportStreamId", intField("transportStreamId") },
+                { "serviceId", intField("serviceId") },
+                { "startTimeUnixMillis", intField("startTimeUnixMillis") },
+                { "durationSeconds", intField("durationSeconds") },
+                { "timed", true },
+                { "series", false },
+                { "eventId", nullptr },
+            };
+            if (requestJson.contains("title") && requestJson["title"].is_string())
+            {
+                auto title = requestJson["title"].get<std::string>();
+                if (title.size() > 256)
+                {
+                    throw std::runtime_error("title is too long");
+                }
+                reservation["title"] = title;
+            }
+            long long start = reservation["startTimeUnixMillis"].get<long long>();
+            long long now = UnixMillisNow();
+            if (start < now - 10 * 60 * 1000 || start > now + 366LL * 24 * 60 * 60 * 1000)
+            {
+                throw std::runtime_error("startTimeUnixMillis is out of range");
+            }
+            std::string error;
+            if (!this->ValidateReservationForStorage(reservation, error))
+            {
+                throw std::runtime_error(error);
+            }
+            this->LoadReservations();
+            nlohmann::json conflicts;
+            bool full = false;
+            {
+                std::lock_guard<std::mutex> lock(this->reservationsMutex);
+                if (this->reservations.size() >= 256)
+                {
+                    full = true;
+                }
+                else
+                {
+                    auto next = this->reservations;
+                    next.push_back(reservation);
+                    conflicts = this->FindReservationConflicts(next);
+                    this->reservations = next;
+                }
+            }
+            if (full)
+            {
+                sendJsonStatus("409 Conflict", { { "ok", false }, { "error", "reservation list is full" } });
+            }
+            else
+            {
+                this->SaveReservations();
+                sendJsonStatus("201 Created", {
+                    { "ok", true },
+                    { "reservation", reservation },
+                    { "conflicts", conflicts },
+                });
+            }
+        }
+        catch (const std::exception& e)
+        {
+            sendJsonStatus("400 Bad Request", { { "ok", false }, { "error", e.what() } });
+        }
+        catch (...)
+        {
+            sendJsonStatus("400 Bad Request", { { "ok", false }, { "error", "invalid request" } });
         }
     }
     else if (method == "POST" && path == "/companion/message")

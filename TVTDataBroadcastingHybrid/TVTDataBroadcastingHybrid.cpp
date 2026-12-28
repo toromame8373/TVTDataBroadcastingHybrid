@@ -572,6 +572,10 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     void SaveReservations();
     void ReplaceReservations(const nlohmann::json& value);
     void CheckReservations();
+    // 既存予約の開始・長さをEPGの変更 (延長・繰り下げ等) に追随させる。
+    // 新規の自動予約はしない。時刻指定予約 (timed) は対象外。
+    void FollowReservationChanges();
+    ULONGLONG lastReservationFollowTick = 0;
     std::wstring BuildUserAgent(const std::string& profile, const std::wstring& baseUserAgent);
     // iniの受信機設定 (フォント割当・字幕言語/主副・音声ガイド・
     // アクセシビリティ・EPG用User-Agent) をWebView向けconfig JSONにする。
@@ -4253,6 +4257,29 @@ bool CDataBroadcastingWV2::ValidateReservationForStorage(
             || reservation["durationSeconds"].get<long long>() <= 0)
         {
             error = "durationSeconds must be a positive integer or null";
+            return false;
+        }
+    }
+    if (reservation.contains("timed") && !reservation["timed"].is_boolean())
+    {
+        error = "timed must be a boolean";
+        return false;
+    }
+    if (reservation.value("timed", false))
+    {
+        // 時刻指定予約は開始時刻と長さが確定していないと実行できない。
+        auto start = ReservationTimeMillis(reservation, "startTimeUnixMillis");
+        if (!start)
+        {
+            error = "timed reservation requires startTimeUnixMillis";
+            return false;
+        }
+        if (!reservation.contains("durationSeconds")
+            || !reservation["durationSeconds"].is_number_integer()
+            || reservation["durationSeconds"].get<long long>() <= 0
+            || reservation["durationSeconds"].get<long long>() > 12 * 60 * 60)
+        {
+            error = "timed reservation requires durationSeconds within 12 hours";
             return false;
         }
     }
