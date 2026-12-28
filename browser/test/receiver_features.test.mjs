@@ -45,6 +45,8 @@ import {
     formatMakerId,
     makeTimedReservation,
     followReservationChanges,
+    resolveCaptionSettings,
+    selectCaptionCues,
 } from "../src/receiver_features.ts";
 
 const defaults = { originalNetworkId: 0x7fe0, transportStreamId: 0x7fe0, serviceId: 0x0400, eventId: null, seriesId: null };
@@ -444,4 +446,35 @@ test("reservations follow program start and duration changes safely", () => {
     assert.equal(followReservationChanges([reservation], [program], { enabled: false }).changed, false);
     const timed = makeTimedReservation("record", defaults, start, 1800);
     assert.equal(followReservationChanges([timed], [program], { nowMs: start - 3600_000 }).changed, false);
+});
+
+test("caption settings normalize language and audio mode", () => {
+    assert.deepEqual(resolveCaptionSettings({}), { language: "ja", audioMode: "main" });
+    assert.deepEqual(resolveCaptionSettings({ language: "EN", audioMode: "sub" }),
+        { language: "en", audioMode: "sub" });
+    assert.deepEqual(resolveCaptionSettings({ language: "en-US", audioMode: "main-sub" }),
+        { language: "en", audioMode: "main-sub" });
+    assert.deepEqual(resolveCaptionSettings({ language: "japanese", audioMode: "both" }),
+        { language: "ja", audioMode: "main" });
+    assert.deepEqual(resolveCaptionSettings({ captionLanguage: "ko", captionAudioMode: "sub" }),
+        { language: "ko", audioMode: "sub" });
+});
+
+test("ttml cues carry xml:lang and selection prefers the requested language", () => {
+    const xml = '<tt xml:lang="ja"><body><div>'
+        + '<p begin="0s" end="2s">日本語</p>'
+        + '<p begin="0s" end="2s" xml:lang="en">English</p>'
+        + '<p begin="2s" end="4s" xml:lang="en-US">Next</p>'
+        + "</div></body></tt>";
+    const cues = parseTtml(xml);
+    assert.equal(cues.length, 3);
+    assert.equal(cues[0].lang, "ja");
+    assert.equal(cues[1].lang, "en");
+    assert.deepEqual(selectCaptionCues(cues, "en").map((c) => c.text), ["English", "Next"]);
+    assert.deepEqual(selectCaptionCues(cues, "ja").map((c) => c.text), ["日本語"]);
+    // 一致する言語が無ければ全体を返す
+    assert.equal(selectCaptionCues(cues, "ko").length, 3);
+    const noLang = parseTtml('<tt><body><p begin="0s">x</p></body></tt>');
+    assert.equal(noLang[0].lang, null);
+    assert.equal(selectCaptionCues(noLang, "ja").length, 1);
 });

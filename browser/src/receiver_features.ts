@@ -483,7 +483,7 @@ export function sanitizeKeyCodes(
 // ARIB-TTML 字幕の最小パーサ (p/span、begin/end/dur、テキスト)。
 // ルビ・外字・レイアウト等の高度な指定は扱わない。
 // ---------------------------------------------------------------
-export type TtmlCue = { beginMs: number, endMs: number | null, text: string };
+export type TtmlCue = { beginMs: number, endMs: number | null, text: string, lang: string | null };
 
 function parseTtmlTime(value: string | undefined): number | null {
     if (value == null) {
@@ -511,8 +511,20 @@ function decodeXmlEntities(text: string): string {
         .replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 }
 
+function xmlLangOf(attrs: string): string | null {
+    const value = /\bxml:lang\s*=\s*"([^"]*)"/i.exec(attrs)?.[1]
+        ?? /\bxml:lang\s*=\s*'([^']*)'/i.exec(attrs)?.[1]
+        ?? /\blang\s*=\s*"([^"]*)"/i.exec(attrs)?.[1];
+    const lang = value?.trim().toLowerCase();
+    return lang ? lang : null;
+}
+
 export function parseTtml(xml: string): TtmlCue[] {
     const cues: TtmlCue[] = [];
+    // 文書全体 (tt/body/div) のxml:langを既定とし、p側の指定で上書きする
+    const documentLang = xmlLangOf(/<tt\b([^>]*)>/i.exec(xml)?.[1] ?? "")
+        ?? xmlLangOf(/<body\b([^>]*)>/i.exec(xml)?.[1] ?? "")
+        ?? xmlLangOf(/<div\b([^>]*)>/i.exec(xml)?.[1] ?? "");
     const pPattern = /<p\b([^>]*)>([\s\S]*?)<\/p\s*>/gi;
     let match: RegExpExecArray | null;
     while ((match = pPattern.exec(xml)) != null) {
@@ -529,7 +541,7 @@ export function parseTtml(xml: string): TtmlCue[] {
             match[2].replace(/<br\b[^>]*\/?>/gi, "\n").replace(/<[^>]+>/g, ""),
         ).replace(/[ \t]+\n/g, "\n").trim();
         if (text !== "") {
-            cues.push({ beginMs, endMs, text });
+            cues.push({ beginMs, endMs, text, lang: xmlLangOf(attrs) ?? documentLang });
         }
     }
     return cues.sort((a, b) => a.beginMs - b.beginMs);
@@ -1353,4 +1365,45 @@ export function followReservationChanges(
         return after;
     });
     return { reservations: result, changed: changes.length > 0, changes };
+}
+
+// ---------------------------------------------------------------
+// 字幕の言語・音声モード設定。
+// ---------------------------------------------------------------
+export type CaptionAudioMode = "main" | "sub" | "main-sub";
+
+export type CaptionSettings = {
+    language: string,
+    audioMode: CaptionAudioMode,
+};
+
+// 言語コードの主サブタグ (2-3文字小文字) だけを取り出す。不正ならnull。
+export function normalizeCaptionLanguage(value: unknown): string | null {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const match = /^([a-z]{2,3})(?:[-_][a-z0-9]{2,8})*$/i.exec(value.trim());
+    return match ? match[1].toLowerCase() : null;
+}
+
+export function resolveCaptionSettings(input: {
+    language?: unknown,
+    audioMode?: unknown,
+    captionLanguage?: unknown,
+    captionAudioMode?: unknown,
+} = {}): CaptionSettings {
+    const language = normalizeCaptionLanguage(input.language ?? input.captionLanguage) ?? "ja";
+    const rawMode = typeof (input.audioMode ?? input.captionAudioMode) === "string"
+        ? String(input.audioMode ?? input.captionAudioMode).trim().toLowerCase()
+        : "";
+    const audioMode: CaptionAudioMode = rawMode === "sub" || rawMode === "main-sub" ? rawMode : "main";
+    return { language, audioMode };
+}
+
+// 指定言語に一致するcueがあればそれだけを、無ければ全体を返す。
+// 言語不明 (lang無し) のcueは、一致するものがある場合は含めない。
+export function selectCaptionCues<T extends { lang?: string | null }>(cues: T[], language: unknown): T[] {
+    const wanted = normalizeCaptionLanguage(language) ?? "ja";
+    const matched = cues.filter((cue) => normalizeCaptionLanguage(cue.lang ?? undefined) === wanted);
+    return matched.length > 0 ? matched : [...cues];
 }
