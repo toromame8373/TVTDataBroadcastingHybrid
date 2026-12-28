@@ -37,6 +37,11 @@
 #define IDC_KEY_VCR_TRACK_NEXT 1106
 #define IDC_KEY_VCR_TRACK_PREV 1107
 #define IDC_STOP_HTML5 1108
+#define IDC_SHOW_CHANNEL_BANNER 1109
+// 番組表コマンド／メニュー用ID (プラグインコマンドIDとは別空間)
+#define ID_PROGRAMGUIDE_DATA_INFO 1
+#define ID_PROGRAMGUIDE_MENU_DATA_INFO 1
+#define ID_PROGRAMGUIDE_MENU_TUNE_DATA 2
 #pragma comment(lib, "winscard.lib")
 #pragma comment(lib, "ws2_32.lib")
 
@@ -393,6 +398,9 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     virtual bool OnPluginSettings(HWND hwndOwner);
     virtual bool OnColorChange();
     virtual bool OnPanelItemNotify(TVTest::PanelItemEventInfo* pInfo);
+    virtual bool OnProgramGuideCommand(UINT Command, const TVTest::ProgramGuideCommandParam* pParam);
+    virtual int OnProgramGuideProgramInitializeMenu(const TVTest::ProgramGuideProgramInfo* pProgramInfo, const TVTest::ProgramGuideProgramInitializeMenuInfo* pInfo);
+    virtual bool OnProgramGuideProgramMenuSelected(const TVTest::ProgramGuideProgramInfo* pProgramInfo, UINT Command);
     virtual bool OnVolumeChange(int Volume, bool fMute);
     virtual bool OnAudioStreamChange(int Stream);
     virtual bool OnStereoModeChange(int StereoMode);
@@ -575,6 +583,25 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     void CompanionDiscoveryLoop(int port, std::string advertiseAddress);
     void HandleCompanionClient(SOCKET client, std::string token);
     nlohmann::json CompanionStatus();
+    // 受信機まわりの表示・連携 (番組情報、信号、視聴履歴、番組検索、案内表示)
+    std::mutex receiverSnapshotMutex;
+    nlohmann::json receiverSnapshot = nlohmann::json::object();
+    nlohmann::json epgCache = nlohmann::json::array();
+    ULONGLONG lastSnapshotTick = 0;
+    ULONGLONG lastEpgCacheTick = 0;
+    int lastEpgCacheServiceId = -1;
+    nlohmann::json viewingHistory = nlohmann::json::array();
+    bool viewingHistoryLoaded = false;
+    void RefreshReceiverSnapshot(bool forceEpgCache);
+    nlohmann::json ReceiverSnapshot();
+    nlohmann::json SearchEpgCache(const std::string& query, int genreLevel1, size_t limit);
+    void LoadViewingHistory();
+    void SaveViewingHistory();
+    void RecordViewingHistory();
+    nlohmann::json StreamingLinksJson(const std::string& title);
+    void ShowChannelBanner();
+    void ShowProgramCard(const TVTest::ProgramGuideProgramInfo& program, bool tuneToDataBroadcasting);
+    UINT programGuideMenuBase = 0;
     void QueueCompanionMessage(const nlohmann::json& message);
     void ProcessCompanionQueue();
     void BroadcastCompanion(const nlohmann::json& message);
@@ -740,6 +767,13 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
             // service_bound_flag: サービスの切り替えでアプリケーションは終了する
             this->StopHtml5(false);
         }
+        // 視聴履歴へ記録し、設定されていれば選局バナーを出す
+        this->RecordViewingHistory();
+        this->RefreshReceiverSnapshot(true);
+        if (this->GetIniItem(L"ChannelBanner", 0))
+        {
+            this->ShowChannelBanner();
+        }
     }
     Tune();
     return true;
@@ -862,6 +896,20 @@ bool CDataBroadcastingWV2::Initialize()
     m_pApp->RegisterCommand(IDC_KEY_VCR_TRACK_PREV, L"VcrTrackPrev", L"前へ");
     // HTML5アプリケーションの手動終了 (AUTOSTARTの即再起動を抑止する)
     m_pApp->RegisterCommand(IDC_STOP_HTML5, L"StopHtml5", L"HTML5アプリ終了");
+    m_pApp->RegisterCommand(IDC_SHOW_CHANNEL_BANNER, L"ShowChannelBanner", L"チャンネルバナー表示");
+    // 番組表の番組に対するコマンド (ダブルクリックやキーに割り当て可能)。
+    // 番組表でdボタンを押したときのデータ放送／案内表示に相当する入口。
+    {
+        TVTest::ProgramGuideCommandInfo guideCommand = {};
+        guideCommand.Type = TVTest::PROGRAMGUIDE_COMMAND_TYPE_PROGRAM;
+        guideCommand.Flags = 0;
+        guideCommand.ID = ID_PROGRAMGUIDE_DATA_INFO;
+        guideCommand.pszText = L"データ放送・番組案内を表示";
+        guideCommand.pszName = L"DataBroadcastingInfo";
+        m_pApp->RegisterProgramGuideCommand(&guideCommand, 1);
+        m_pApp->EnableProgramGuideEvent(
+            TVTest::PROGRAMGUIDE_EVENT_GENERAL | TVTest::PROGRAMGUIDE_EVENT_PROGRAM);
+    }
     m_pApp->RegisterPluginIconFromResource(g_hinstDLL, MAKEINTRESOURCEW(IDB_PLUGIN));
     TVTest::PanelItemInfo panel = {};
     panel.Size = sizeof(panel);
@@ -959,6 +1007,7 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
             }
             pThis->CheckDB4K();
             pThis->CheckReservations();
+            pThis->RefreshReceiverSnapshot(false);
             break;
         }
         }
@@ -1736,6 +1785,16 @@ void CDataBroadcastingWV2::InitWebView2()
                                 this->DestroyOneSegWindow();
                             }
 #endif
+                            auto wuri = utf8StrToWString(uri.c_str());
+                            ShellExecuteW(nullptr, L"open", wuri.c_str(), nullptr, nullptr, SW_SHOW);
+                        }
+                    }
+                    else if (type == "openLink")
+                    {
+                        // 案内カードの配信リンク。httpsのみ既定ブラウザで開く。
+                        auto uri = a.value("url", std::string());
+                        if (uri.starts_with("https://"))
+                        {
                             auto wuri = utf8StrToWString(uri.c_str());
                             ShellExecuteW(nullptr, L"open", wuri.c_str(), nullptr, nullptr, SW_SHOW);
                         }
@@ -2557,6 +2616,9 @@ bool CDataBroadcastingWV2::OnCommand(int ID)
             return true;
         case IDC_DISABLE_CAPTION:
             this->SetCaptionState(false);
+            return true;
+        case IDC_SHOW_CHANNEL_BANNER:
+            this->ShowChannelBanner();
             return true;
         }
     }
@@ -3644,6 +3706,22 @@ bool CDataBroadcastingWV2::DeleteAllSavedData(std::wstring& report)
         }
     }
     addLine(L"視聴・録画予約を削除しました。");
+    // 視聴履歴
+    {
+        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+        this->viewingHistory = nlohmann::json::array();
+        this->viewingHistoryLoaded = true;
+    }
+    {
+        std::error_code ec;
+        auto path = std::filesystem::path(this->baseDirectory) / L"viewing-history.json";
+        if (std::filesystem::exists(path, ec) && !std::filesystem::remove(path, ec))
+        {
+            ok = false;
+            addLine(L"削除できませんでした: " + path.wstring());
+        }
+    }
+    addLine(L"視聴履歴を削除しました。");
     // DIAL用UDN (次回起動時に再生成される)
     this->companionUdn.clear();
     {

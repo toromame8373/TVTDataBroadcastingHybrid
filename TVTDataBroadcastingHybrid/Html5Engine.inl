@@ -2470,6 +2470,608 @@ nlohmann::json CDataBroadcastingWV2::CompanionStatus()
     };
 }
 
+// ---------------------------------------------------------------
+// 受信機まわりの表示・連携
+// 番組情報・信号状態のスナップショット、視聴履歴、番組検索、
+// チャンネルバナー、番組表からの案内表示を扱う。
+// TVTest APIの呼び出しはUIスレッド側で行い、外部端末連携の
+// スレッドからはキャッシュ済みJSONだけを読む。
+// ---------------------------------------------------------------
+namespace {
+struct GenreEntry { const char* name; const char* color; };
+const GenreEntry kGenreTable[16] = {
+    { "ニュース／報道", "#4a7ebb" }, { "スポーツ", "#3d9970" },
+    { "情報／ワイドショー", "#e0a458" }, { "ドラマ", "#b565a7" },
+    { "音楽", "#7d6fb8" }, { "バラエティ", "#d97742" },
+    { "映画", "#8c6d4f" }, { "アニメ／特撮", "#4fa3a5" },
+    { "ドキュメンタリー／教養", "#6b8e5a" }, { "劇場／公演", "#a5526e" },
+    { "趣味／教育", "#5a7d9a" }, { "福祉", "#7a9e7e" },
+    { "予備", "#888888" }, { "予備", "#888888" },
+    { "拡張", "#888888" }, { "その他", "#666666" },
+};
+
+// EPG日時はUTC+9表記。Unixミリ秒(UTC)へ変換する。
+long long EpgTimeToUnixMillis(const SYSTEMTIME& st)
+{
+    FILETIME ft = {};
+    if (!SystemTimeToFileTime(&st, &ft))
+    {
+        return 0;
+    }
+    ULARGE_INTEGER value;
+    value.LowPart = ft.dwLowDateTime;
+    value.HighPart = ft.dwHighDateTime;
+    return (long long)(value.QuadPart / 10000ULL) - 11644473600000LL - 9LL * 3600 * 1000;
+}
+
+std::string FormatClockJst(long long unixMillis)
+{
+    long long jst = unixMillis + 9LL * 3600 * 1000;
+    long long dayMs = ((jst % 86400000LL) + 86400000LL) % 86400000LL;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%02lld:%02lld", dayMs / 3600000LL, (dayMs / 60000LL) % 60LL);
+    return buf;
+}
+
+std::string PercentEncode(const std::string& value)
+{
+    static const char* hex = "0123456789ABCDEF";
+    std::string result;
+    for (unsigned char c : value)
+    {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~')
+        {
+            result += (char)c;
+        }
+        else
+        {
+            result += '%';
+            result += hex[c >> 4];
+            result += hex[c & 0x0f];
+        }
+    }
+    return result;
+}
+
+// 検索用の簡易正規化: ASCII小文字化とカタカナ→ひらがな。
+std::string FoldSearchText(const std::string& value)
+{
+    std::string result;
+    for (size_t i = 0; i < value.size();)
+    {
+        unsigned char c = (unsigned char)value[i];
+        if (c < 0x80)
+        {
+            result += (char)std::tolower(c);
+            i++;
+            continue;
+        }
+        // UTF-8のコードポイントを1つ読む
+        uint32_t cp = 0;
+        size_t len = 0;
+        if ((c & 0xe0) == 0xc0 && i + 1 < value.size()) { cp = c & 0x1f; len = 2; }
+        else if ((c & 0xf0) == 0xe0 && i + 2 < value.size()) { cp = c & 0x0f; len = 3; }
+        else if ((c & 0xf8) == 0xf0 && i + 3 < value.size()) { cp = c & 0x07; len = 4; }
+        if (len == 0)
+        {
+            result += value[i];
+            i++;
+            continue;
+        }
+        for (size_t j = 1; j < len; j++)
+        {
+            cp = (cp << 6) | ((unsigned char)value[i + j] & 0x3f);
+        }
+        if (cp >= 0x30a1 && cp <= 0x30f6)
+        {
+            cp -= 0x60;
+        }
+        // 再エンコード
+        if (cp < 0x80) { result += (char)cp; }
+        else if (cp < 0x800)
+        {
+            result += (char)(0xc0 | (cp >> 6));
+            result += (char)(0x80 | (cp & 0x3f));
+        }
+        else if (cp < 0x10000)
+        {
+            result += (char)(0xe0 | (cp >> 12));
+            result += (char)(0x80 | ((cp >> 6) & 0x3f));
+            result += (char)(0x80 | (cp & 0x3f));
+        }
+        else
+        {
+            result += (char)(0xf0 | (cp >> 18));
+            result += (char)(0x80 | ((cp >> 12) & 0x3f));
+            result += (char)(0x80 | ((cp >> 6) & 0x3f));
+            result += (char)(0x80 | (cp & 0x3f));
+        }
+        i += len;
+    }
+    return result;
+}
+} // namespace
+
+void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
+{
+    ULONGLONG tick = GetTickCount64();
+    if (!forceEpgCache && tick - this->lastSnapshotTick < 5000)
+    {
+        return;
+    }
+    this->lastSnapshotTick = tick;
+
+    nlohmann::json snapshot = nlohmann::json::object();
+    snapshot["serviceName"] = wstrToUTF8String(this->currentService.szServiceName);
+    snapshot["channelName"] = wstrToUTF8String(this->currentChannel.szChannelName);
+    snapshot["originalNetworkId"] = (int)this->currentChannel.NetworkID;
+    snapshot["transportStreamId"] = (int)this->currentChannel.TransportStreamID;
+    snapshot["serviceId"] = (int)this->currentService.ServiceID;
+    snapshot["updatedAtUnixMillis"] = UnixMillisNow();
+
+    // 信号状態
+    {
+        TVTest::StatusInfo status = {};
+        status.Size = sizeof(status);
+        if (this->m_pApp->GetStatus(&status))
+        {
+            double db = status.SignalLevel;
+            long long errors = (long long)status.ErrorPacketCount + status.DropPacketCount;
+            int score = db >= 15.0 ? 2 : db >= 8.0 ? 1 : 0;
+            if (errors > 1000 && score > 0)
+            {
+                score--;
+            }
+            snapshot["signal"] = {
+                { "signalLevelDb", db },
+                { "bitRate", (long long)status.BitRate },
+                { "errorPackets", (long long)status.ErrorPacketCount },
+                { "dropPackets", (long long)status.DropPacketCount },
+                { "level", score >= 2 ? "good" : score == 1 ? "fair" : "poor" },
+                { "label", score >= 2 ? "良好" : score == 1 ? "普通" : "弱い" },
+            };
+        }
+    }
+
+    // 現在／次の番組
+    auto programJson = [this](bool next) -> nlohmann::json {
+        WCHAR name[512] = {};
+        WCHAR text[2048] = {};
+        TVTest::ProgramInfo info = {};
+        info.Size = sizeof(info);
+        info.pszEventName = name;
+        info.MaxEventName = _countof(name);
+        info.pszEventText = text;
+        info.MaxEventText = _countof(text);
+        if (!this->m_pApp->GetCurrentProgramInfo(&info, next))
+        {
+            return nullptr;
+        }
+        long long startMs = EpgTimeToUnixMillis(info.StartTime);
+        nlohmann::json program = {
+            { "title", wstrToUTF8String(name) },
+            { "text", wstrToUTF8String(text) },
+            { "eventId", (int)info.EventID },
+            { "startTimeUnixMillis", startMs },
+            { "durationSeconds", (long long)info.Duration },
+            { "timeRange", FormatClockJst(startMs) + "–" + FormatClockJst(startMs + (long long)info.Duration * 1000) },
+        };
+        // ジャンルはEPG詳細から取る
+        TVTest::EpgEventQueryInfo query = {};
+        query.NetworkID = this->currentChannel.NetworkID;
+        query.TransportStreamID = this->currentChannel.TransportStreamID;
+        query.ServiceID = this->currentService.ServiceID;
+        query.Type = TVTest::EPG_EVENT_QUERY_EVENTID;
+        query.EventID = info.EventID;
+        if (auto* event = this->m_pApp->GetEpgEventInfo(&query))
+        {
+            if (event->ContentListLength > 0 && event->ContentList)
+            {
+                int genre = event->ContentList[0].ContentNibbleLevel1;
+                program["genreLevel1"] = genre;
+                program["genreName"] = kGenreTable[genre & 0x0f].name;
+                program["genreColor"] = kGenreTable[genre & 0x0f].color;
+            }
+            this->m_pApp->FreeEpgEventInfo(event);
+        }
+        return program;
+    };
+    snapshot["currentProgram"] = programJson(false);
+    snapshot["nextProgram"] = programJson(true);
+
+    {
+        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+        this->receiverSnapshot = snapshot;
+    }
+
+    // 番組検索用に現在サービスのEPGをキャッシュする (60秒ごと／選局時)
+    if (forceEpgCache || tick - this->lastEpgCacheTick >= 60000
+        || this->lastEpgCacheServiceId != (int)this->currentService.ServiceID)
+    {
+        this->lastEpgCacheTick = tick;
+        this->lastEpgCacheServiceId = (int)this->currentService.ServiceID;
+        TVTest::EpgEventList list = {};
+        list.NetworkID = this->currentChannel.NetworkID;
+        list.TransportStreamID = this->currentChannel.TransportStreamID;
+        list.ServiceID = this->currentService.ServiceID;
+        nlohmann::json cache = nlohmann::json::array();
+        if (this->m_pApp->GetEpgEventList(&list))
+        {
+            for (int i = 0; i < list.NumEvents && cache.size() < 2000; i++)
+            {
+                auto* event = list.EventList ? list.EventList[i] : nullptr;
+                if (!event)
+                {
+                    continue;
+                }
+                long long startMs = EpgTimeToUnixMillis(event->StartTime);
+                nlohmann::json item = {
+                    { "title", event->pszEventName ? wstrToUTF8String(event->pszEventName) : "" },
+                    { "text", event->pszEventText ? wstrToUTF8String(event->pszEventText) : "" },
+                    { "eventId", (int)event->EventID },
+                    { "startTimeUnixMillis", startMs },
+                    { "durationSeconds", (long long)event->Duration },
+                    { "timeRange", FormatClockJst(startMs) + "–" + FormatClockJst(startMs + (long long)event->Duration * 1000) },
+                    { "serviceName", snapshot["serviceName"] },
+                };
+                if (event->ContentListLength > 0 && event->ContentList)
+                {
+                    int genre = event->ContentList[0].ContentNibbleLevel1;
+                    item["genreLevel1"] = genre;
+                    item["genreName"] = kGenreTable[genre & 0x0f].name;
+                    item["genreColor"] = kGenreTable[genre & 0x0f].color;
+                }
+                cache.push_back(item);
+            }
+            this->m_pApp->FreeEpgEventList(&list);
+        }
+        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+        this->epgCache = cache;
+    }
+}
+
+nlohmann::json CDataBroadcastingWV2::ReceiverSnapshot()
+{
+    std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+    return this->receiverSnapshot;
+}
+
+nlohmann::json CDataBroadcastingWV2::SearchEpgCache(const std::string& query, int genreLevel1, size_t limit)
+{
+    // 空白区切りのAND検索。対象は現在サービスのEPGキャッシュ。
+    std::vector<std::string> keywords;
+    std::istringstream stream(FoldSearchText(query));
+    std::string word;
+    while (stream >> word)
+    {
+        keywords.push_back(word);
+    }
+    nlohmann::json results = nlohmann::json::array();
+    std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+    long long now = UnixMillisNow();
+    for (auto&& item : this->epgCache)
+    {
+        if (results.size() >= std::min<size_t>(limit, 200))
+        {
+            break;
+        }
+        long long start = item.value("startTimeUnixMillis", 0LL);
+        long long duration = item.value("durationSeconds", 0LL);
+        if (start + duration * 1000 <= now)
+        {
+            continue;
+        }
+        if (genreLevel1 >= 0 && item.value("genreLevel1", -1) != genreLevel1)
+        {
+            continue;
+        }
+        std::string haystack = FoldSearchText(
+            item.value("title", std::string()) + " " + item.value("text", std::string())
+            + " " + item.value("genreName", std::string()));
+        bool match = true;
+        for (auto&& keyword : keywords)
+        {
+            if (haystack.find(keyword) == std::string::npos)
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+        {
+            results.push_back(item);
+        }
+    }
+    return results;
+}
+
+void CDataBroadcastingWV2::LoadViewingHistory()
+{
+    std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+    if (this->viewingHistoryLoaded)
+    {
+        return;
+    }
+    this->viewingHistoryLoaded = true;
+    nlohmann::json json;
+    bool existed = false;
+    if (this->ReadJsonFileWithCorruptBackup(
+            std::filesystem::path(this->baseDirectory) / L"viewing-history.json", json, existed)
+        && json.is_array())
+    {
+        this->viewingHistory = nlohmann::json::array();
+        for (auto&& entry : json)
+        {
+            if (entry.is_object() && entry.contains("serviceId")
+                && this->viewingHistory.size() < 50)
+            {
+                this->viewingHistory.push_back(entry);
+            }
+        }
+    }
+}
+
+void CDataBroadcastingWV2::SaveViewingHistory()
+{
+    nlohmann::json snapshot;
+    {
+        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+        snapshot = this->viewingHistory;
+    }
+    this->WriteTextFileAtomically(
+        std::filesystem::path(this->baseDirectory) / L"viewing-history.json", snapshot.dump());
+}
+
+void CDataBroadcastingWV2::RecordViewingHistory()
+{
+    if (this->currentService.ServiceID == 0)
+    {
+        return;
+    }
+    this->LoadViewingHistory();
+    nlohmann::json entry = {
+        { "originalNetworkId", (int)this->currentChannel.NetworkID },
+        { "transportStreamId", (int)this->currentChannel.TransportStreamID },
+        { "serviceId", (int)this->currentService.ServiceID },
+        { "serviceName", wstrToUTF8String(this->currentService.szServiceName) },
+        { "channelName", wstrToUTF8String(this->currentChannel.szChannelName) },
+        { "lastWatchedMs", UnixMillisNow() },
+        { "watchCount", 1 },
+    };
+    {
+        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+        nlohmann::json next = nlohmann::json::array();
+        for (auto&& old : this->viewingHistory)
+        {
+            if (old.value("originalNetworkId", -1) == entry["originalNetworkId"]
+                && old.value("transportStreamId", -1) == entry["transportStreamId"]
+                && old.value("serviceId", -1) == entry["serviceId"])
+            {
+                entry["watchCount"] = old.value("watchCount", 1) + 1;
+            }
+            else if (next.size() < 49)
+            {
+                next.push_back(old);
+            }
+        }
+        next.insert(next.begin(), entry);
+        this->viewingHistory = next;
+    }
+    this->SaveViewingHistory();
+}
+
+nlohmann::json CDataBroadcastingWV2::StreamingLinksJson(const std::string& title)
+{
+    // ini StreamingLinkTemplates: "ラベル|https://...{title};..." 形式。
+    // https以外と {title} の無いものは受け付けない。開くだけで連携はしない。
+    nlohmann::json links = nlohmann::json::array();
+    if (title.empty())
+    {
+        return links;
+    }
+    auto setting = wstrToUTF8String(this->GetIniItem(L"StreamingLinkTemplates", L"").c_str());
+    std::istringstream stream(setting);
+    std::string part;
+    while (std::getline(stream, part, ';') && links.size() < 8)
+    {
+        auto sep = part.find('|');
+        if (sep == std::string::npos || sep == 0)
+        {
+            continue;
+        }
+        std::string label = part.substr(0, sep);
+        std::string url = part.substr(sep + 1);
+        if (!url.starts_with("https://") || url.find("{title}") == std::string::npos)
+        {
+            continue;
+        }
+        std::string encoded = PercentEncode(title);
+        size_t pos = 0;
+        while ((pos = url.find("{title}", pos)) != std::string::npos)
+        {
+            url.replace(pos, 7, encoded);
+            pos += encoded.size();
+        }
+        links.push_back({ { "label", label }, { "url", url } });
+    }
+    return links;
+}
+
+void CDataBroadcastingWV2::ShowChannelBanner()
+{
+    if (!this->webView)
+    {
+        return;
+    }
+    this->RefreshReceiverSnapshot(false);
+    auto snapshot = this->ReceiverSnapshot();
+    auto program = snapshot.value("currentProgram", nlohmann::json(nullptr));
+    long long now = UnixMillisNow();
+    int progress = 0;
+    if (program.is_object())
+    {
+        long long start = program.value("startTimeUnixMillis", 0LL);
+        long long duration = program.value("durationSeconds", 0LL);
+        if (duration > 0 && now > start)
+        {
+            progress = (int)std::min<long long>(100, (now - start) * 100 / (duration * 1000));
+        }
+    }
+    nlohmann::json msg = {
+        { "type", "channelBanner" },
+        { "serviceName", snapshot.value("serviceName", std::string()) },
+        { "channelName", snapshot.value("channelName", std::string()) },
+        { "title", program.is_object() ? program.value("title", std::string()) : "" },
+        { "genreName", program.is_object() ? program.value("genreName", std::string()) : "" },
+        { "genreColor", program.is_object() ? program.value("genreColor", std::string()) : "" },
+        { "timeRange", program.is_object() ? program.value("timeRange", std::string()) : "" },
+        { "progressPercent", progress },
+        { "signalLabel", snapshot.contains("signal") ? snapshot["signal"].value("label", std::string()) : "" },
+        { "timeoutMs", (int)this->GetIniItem(L"ChannelBannerTimeoutMs", 5000) },
+    };
+    auto wjson = utf8StrToWString(msg.dump().c_str());
+    this->webView->PostWebMessageAsJson(wjson.c_str());
+}
+
+void CDataBroadcastingWV2::ShowProgramCard(
+    const TVTest::ProgramGuideProgramInfo& program, bool tuneToDataBroadcasting)
+{
+    // 番組表で選んだ番組の案内カード。放送中の現在サービスなら
+    // データ放送そのものも開く (番組表でdボタンを押した表示に相当)。
+    long long startMs = EpgTimeToUnixMillis(program.StartTime);
+    long long endMs = startMs + (long long)program.Duration * 1000;
+    long long now = UnixMillisNow();
+    bool onAir = startMs <= now && now < endMs;
+    bool sameService = program.NetworkID == this->currentChannel.NetworkID
+        && program.TransportStreamID == this->currentChannel.TransportStreamID
+        && program.ServiceID == this->currentService.ServiceID;
+
+    std::string title;
+    std::string text;
+    std::string genreName;
+    std::string genreColor;
+    TVTest::EpgEventQueryInfo query = {};
+    query.NetworkID = program.NetworkID;
+    query.TransportStreamID = program.TransportStreamID;
+    query.ServiceID = program.ServiceID;
+    query.Type = TVTest::EPG_EVENT_QUERY_EVENTID;
+    query.EventID = program.EventID;
+    if (auto* event = this->m_pApp->GetEpgEventInfo(&query))
+    {
+        title = event->pszEventName ? wstrToUTF8String(event->pszEventName) : "";
+        text = event->pszEventText ? wstrToUTF8String(event->pszEventText) : "";
+        if (event->ContentListLength > 0 && event->ContentList)
+        {
+            int genre = event->ContentList[0].ContentNibbleLevel1 & 0x0f;
+            genreName = kGenreTable[genre].name;
+            genreColor = kGenreTable[genre].color;
+        }
+        this->m_pApp->FreeEpgEventInfo(event);
+    }
+
+    if (tuneToDataBroadcasting && !sameService)
+    {
+        this->TuneToService(program.NetworkID, program.TransportStreamID, program.ServiceID);
+    }
+    if (!this->m_pApp->IsPluginEnabled())
+    {
+        this->m_pApp->EnablePlugin(true);
+    }
+    if (onAir && (sameService || tuneToDataBroadcasting))
+    {
+        // 連動データ放送を開く
+        this->OnCommand(IDC_KEY_D);
+    }
+    if (!this->webView)
+    {
+        // 有効化直後はWebView生成が間に合わないことがある。その場合は
+        // データ放送側の表示だけが残る (案内カードは次回から出る)。
+        return;
+    }
+    std::string note;
+    if (onAir)
+    {
+        note = "放送中です。データ放送はdボタンで表示できます。";
+    }
+    else if (startMs > now)
+    {
+        note = "放送前です。視聴・録画予約は番組表から行えます。";
+    }
+    else
+    {
+        note = "放送終了した番組です。";
+    }
+    nlohmann::json msg = {
+        { "type", "programCard" },
+        { "serviceName", sameService ? wstrToUTF8String(this->currentService.szServiceName) : "" },
+        { "title", title },
+        { "text", text },
+        { "genreName", genreName },
+        { "genreColor", genreColor },
+        { "timeRange", FormatClockJst(startMs) + "–" + FormatClockJst(endMs) },
+        { "note", note },
+        { "links", this->StreamingLinksJson(title) },
+        { "timeoutMs", 15000 },
+    };
+    auto wjson = utf8StrToWString(msg.dump().c_str());
+    this->webView->PostWebMessageAsJson(wjson.c_str());
+}
+
+bool CDataBroadcastingWV2::OnProgramGuideCommand(
+    UINT Command, const TVTest::ProgramGuideCommandParam* pParam)
+{
+    if (Command != ID_PROGRAMGUIDE_DATA_INFO || !pParam)
+    {
+        return false;
+    }
+    // ini EpgDataButtonAction=tune の場合は選局してデータ放送を開く
+    bool tune = this->GetIniItem(L"EpgDataButtonAction", L"info") == L"tune";
+    this->ShowProgramCard(pParam->Program, tune);
+    return true;
+}
+
+int CDataBroadcastingWV2::OnProgramGuideProgramInitializeMenu(
+    const TVTest::ProgramGuideProgramInfo* pProgramInfo,
+    const TVTest::ProgramGuideProgramInitializeMenuInfo* pInfo)
+{
+    if (!pInfo || !pInfo->hmenu)
+    {
+        return 0;
+    }
+    this->programGuideMenuBase = pInfo->Command;
+    AppendMenuW(pInfo->hmenu, MF_STRING, pInfo->Command + ID_PROGRAMGUIDE_MENU_DATA_INFO,
+        L"データ放送・番組案内を表示");
+    AppendMenuW(pInfo->hmenu, MF_STRING, pInfo->Command + ID_PROGRAMGUIDE_MENU_TUNE_DATA,
+        L"選局してデータ放送を表示");
+    return 2;
+}
+
+bool CDataBroadcastingWV2::OnProgramGuideProgramMenuSelected(
+    const TVTest::ProgramGuideProgramInfo* pProgramInfo, UINT Command)
+{
+    if (!pProgramInfo)
+    {
+        return false;
+    }
+    // 選択通知のCommandが相対値か絶対値かは版により得るため両対応にする
+    if (this->programGuideMenuBase != 0 && Command > this->programGuideMenuBase)
+    {
+        Command -= this->programGuideMenuBase;
+    }
+    if (Command == ID_PROGRAMGUIDE_MENU_DATA_INFO)
+    {
+        this->ShowProgramCard(*pProgramInfo, false);
+        return true;
+    }
+    if (Command == ID_PROGRAMGUIDE_MENU_TUNE_DATA)
+    {
+        this->ShowProgramCard(*pProgramInfo, true);
+        return true;
+    }
+    return false;
+}
+
 void CDataBroadcastingWV2::QueueCompanionMessage(const nlohmann::json& message)
 {
     {
@@ -2584,6 +3186,63 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
     std::istringstream firstLine(head);
     std::string method, path;
     firstLine >> method >> path;
+    // クエリ文字列を分離する (番組検索用)
+    std::string queryString;
+    {
+        auto queryPos = path.find('?');
+        if (queryPos != std::string::npos)
+        {
+            queryString = path.substr(queryPos + 1);
+            path.resize(queryPos);
+        }
+    }
+    auto queryParam = [&queryString](const std::string& name) -> std::string {
+        std::istringstream stream(queryString);
+        std::string pair;
+        while (std::getline(stream, pair, '&'))
+        {
+            auto eq = pair.find('=');
+            if (eq == std::string::npos || pair.substr(0, eq) != name)
+            {
+                continue;
+            }
+            std::string value = pair.substr(eq + 1);
+            std::string decoded;
+            for (size_t i = 0; i < value.size(); i++)
+            {
+                if (value[i] == '+')
+                {
+                    decoded += ' ';
+                }
+                else if (value[i] == '%' && i + 2 < value.size())
+                {
+                    auto hexValue = [](char c) -> int {
+                        if (c >= '0' && c <= '9') return c - '0';
+                        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                        return -1;
+                    };
+                    int hi = hexValue(value[i + 1]);
+                    int lo = hexValue(value[i + 2]);
+                    if (hi >= 0 && lo >= 0)
+                    {
+                        decoded += (char)(hi * 16 + lo);
+                        i += 2;
+                    }
+                    else
+                    {
+                        decoded += value[i];
+                    }
+                }
+                else
+                {
+                    decoded += value[i];
+                }
+            }
+            return decoded;
+        }
+        return std::string();
+    };
     auto headers = ParseHttpHeaders(head);
     bool publicPath = (method == "GET" && path == "/companion/description.xml")
         || (method == "GET" && path == "/apps");
@@ -2627,6 +3286,51 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
     {
         sendJson(this->CompanionStatus());
     }
+    else if (method == "GET" && path == "/companion/program")
+    {
+        auto snapshot = this->ReceiverSnapshot();
+        auto current = snapshot.value("currentProgram", nlohmann::json(nullptr));
+        sendJson({
+            { "type", "program" },
+            { "serviceName", snapshot.value("serviceName", std::string()) },
+            { "channelName", snapshot.value("channelName", std::string()) },
+            { "currentProgram", current },
+            { "nextProgram", snapshot.value("nextProgram", nlohmann::json(nullptr)) },
+            { "links", current.is_object()
+                ? this->StreamingLinksJson(current.value("title", std::string()))
+                : nlohmann::json::array() },
+            { "updatedAtUnixMillis", snapshot.value("updatedAtUnixMillis", 0LL) },
+        });
+    }
+    else if (method == "GET" && path == "/companion/signal")
+    {
+        auto snapshot = this->ReceiverSnapshot();
+        sendJson({
+            { "type", "signal" },
+            { "signal", snapshot.value("signal", nlohmann::json(nullptr)) },
+            { "updatedAtUnixMillis", snapshot.value("updatedAtUnixMillis", 0LL) },
+        });
+    }
+    else if (method == "GET" && path == "/companion/history")
+    {
+        this->LoadViewingHistory();
+        nlohmann::json history;
+        {
+            std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+            history = this->viewingHistory;
+        }
+        sendJson({ { "type", "history" }, { "history", history } });
+    }
+    else if (method == "GET" && path == "/companion/search")
+    {
+        int genre = -1;
+        try { genre = std::stoi(queryParam("genre")); } catch (...) {}
+        sendJson({
+            { "type", "search" },
+            { "scope", "currentService" },
+            { "results", this->SearchEpgCache(queryParam("q"), genre, 50) },
+        });
+    }
     else if (method == "GET" && path == "/companion/description.xml")
     {
         std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
@@ -2653,14 +3357,7 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
     else if ((method == "POST" || method == "GET") && path.rfind("/apps/", 0) == 0)
     {
         // DIAL形式の起動。URLはクエリまたはJSON本文のurlで受ける
-        std::string url;
-        auto queryPos = path.find("url=");
-        if (queryPos != std::string::npos)
-        {
-            url = path.substr(queryPos + 4);
-            auto amp = url.find('&');
-            if (amp != std::string::npos) url.resize(amp);
-        }
+        std::string url = queryParam("url");
         if (url.empty() && !body.empty())
         {
             try { url = nlohmann::json::parse(body).value("url", std::string()); } catch (...) {}
