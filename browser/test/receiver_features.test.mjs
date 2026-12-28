@@ -622,3 +622,34 @@ test("speakText is a no-op without speech synthesis", () => {
     assert.equal(spoken[1].lang, "ja-JP");
     assert.equal(speakText("案内", { enabled: false, synth, createUtterance: (t) => ({ text: t }) }), false);
 });
+
+test("recording backend defaults to edcb and dispatch state survives normalization", async () => {
+    const { resolveRecordingBackend, edcbDispatchKey, edcbDispatchDecision } =
+        await import("../src/receiver_features.ts");
+    assert.equal(resolveRecordingBackend(undefined), "edcb");
+    assert.equal(resolveRecordingBackend(" EDCB "), "edcb");
+    assert.equal(resolveRecordingBackend("internal"), "internal");
+    assert.equal(resolveRecordingBackend("bogus"), "edcb");
+    const start = Date.parse("2027-01-01T12:00:00+09:00");
+    const rec = makeReservation("record", { ...defaults, event_id: 10 }, defaults, start, 1800);
+    assert.equal(edcbDispatchDecision(rec, "edcb", start - 1000), "dispatch");
+    assert.equal(edcbDispatchDecision(rec, "internal", start - 1000), "internal");
+    const tune = makeReservation("tune", { ...defaults, event_id: 10 }, defaults, start, 1800);
+    assert.equal(edcbDispatchDecision(tune, "edcb", start - 1000), "not-record");
+    const dispatched = { ...rec, edcbStatus: "dispatched", edcbDispatchKey: edcbDispatchKey(rec) };
+    assert.equal(edcbDispatchDecision(dispatched, "edcb", start - 1000), "already-dispatched");
+    const normalized = normalizeReservations([dispatched]);
+    assert.equal(normalized[0].edcbStatus, "dispatched");
+    assert.equal(normalized[0].edcbDispatchKey, edcbDispatchKey(rec));
+    // 渡した後に開始が動いた単発予約は stale (二重登録しない)
+    const moved = { ...dispatched, startTimeUnixMillis: start + 600_000 };
+    assert.equal(edcbDispatchDecision(moved, "edcb", start - 1000), "stale");
+    // シリーズの次回 (開始が後) は新しい回として渡す
+    const series = makeReservation("record", { ...defaults, series_id: 7, event_id: 10 }, defaults, start, 1800);
+    const seriesDone = { ...series, edcbStatus: "dispatched", edcbDispatchKey: edcbDispatchKey(series) };
+    const next = { ...seriesDone, startTimeUnixMillis: start + 7 * 24 * 3600_000 };
+    assert.equal(edcbDispatchDecision(next, "edcb", start - 1000), "dispatch");
+    const awaiting = { ...seriesDone, eventId: null, startTimeUnixMillis: null };
+    assert.equal(edcbDispatchDecision(awaiting, "edcb", start - 1000), "awaiting-next");
+    assert.equal(edcbDispatchDecision(rec, "edcb", start + 1800_000), "expired");
+});

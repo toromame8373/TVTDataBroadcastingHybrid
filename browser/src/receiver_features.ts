@@ -21,6 +21,19 @@ export type Reservation = EventReference & {
     timed?: boolean;
     // 長さ不明の録画に上限を仮置きした場合true
     durationAssumed?: boolean;
+    // 番組名 (時刻指定予約や外部連携で明示された場合。EDCBへ渡す題名に使う)
+    title?: string;
+    // 録画予約を外部録画サーバー (EDCB) へ渡した状態。ネイティブ側が
+    // reservations.json に記録し、ブラウザ側の正規化でも保持する。
+    // pending=未送信/再試行待ち、dispatched=渡し済み、failed=渡せなかった、
+    // stale=渡した後に開始・長さが変わった (サーバー側は旧時刻のまま)
+    edcbStatus?: "pending" | "dispatched" | "failed" | "stale";
+    // 渡し済みの番組を特定するキー (二重登録防止。シリーズの次回判定にも使う)
+    edcbDispatchKey?: string;
+    edcbError?: string;
+    edcbDispatchedAtUnixMillis?: number;
+    edcbLastAttemptUnixMillis?: number;
+    edcbAttempts?: number;
 };
 
 // 長さ不明の録画予約に仮置きする上限 (止まらない録画を防ぐ)
@@ -106,6 +119,36 @@ export function parseTimeMillis(value: unknown): number | null {
     return null;
 }
 
+// ネイティブ側が記録した題名・EDCB渡し状態を、正規化で落とさないための保持。
+// 値の形が正しいものだけを通し、未知の状態文字列は捨てる。
+function preservedReservationMeta(input: unknown): Partial<Reservation> {
+    if (input == null || typeof input !== "object") {
+        return {};
+    }
+    const value = input as any;
+    const meta: Partial<Reservation> = {};
+    if (typeof value.title === "string" && value.title !== "" && value.title.length <= 512) {
+        meta.title = value.title;
+    }
+    if (value.edcbStatus === "pending" || value.edcbStatus === "dispatched"
+        || value.edcbStatus === "failed" || value.edcbStatus === "stale") {
+        meta.edcbStatus = value.edcbStatus;
+    }
+    if (typeof value.edcbDispatchKey === "string" && value.edcbDispatchKey.length <= 256) {
+        meta.edcbDispatchKey = value.edcbDispatchKey;
+    }
+    if (typeof value.edcbError === "string" && value.edcbError.length <= 512) {
+        meta.edcbError = value.edcbError;
+    }
+    for (const key of ["edcbDispatchedAtUnixMillis", "edcbLastAttemptUnixMillis", "edcbAttempts"] as const) {
+        const n = finiteNumber(value[key]);
+        if (n != null && n >= 0) {
+            meta[key] = Math.trunc(n);
+        }
+    }
+    return meta;
+}
+
 export function makeReservation(
     kind: ReservationKind,
     input: unknown,
@@ -130,6 +173,7 @@ export function makeReservation(
         series,
         timed: (input as any)?.timed === true,
         durationAssumed: assumed || (input as any)?.durationAssumed === true,
+        ...preservedReservationMeta(input),
     };
 }
 
@@ -221,7 +265,10 @@ export function markReservationExecuted(list: Reservation[], executed: Reservati
         if (!sameReservationTarget(r, executed)) {
             result.push(r);
         } else if (r.series || r.seriesId != null) {
-            result.push({ ...r, eventId: null, startTimeUnixMillis: null });
+            // 次回放送待ちに戻す。渡し済みキーだけ残し、同じ回を二重に
+            // 渡さない。状態は次回確定時に改めて判定する。
+            const { edcbStatus, edcbError, ...rest } = r;
+            result.push({ ...rest, eventId: null, startTimeUnixMillis: null });
         }
     }
     return normalizeReservations(result);
@@ -257,6 +304,85 @@ export function upsertReservation(list: Reservation[], reservation: Reservation)
 
 export function removeReservation(list: Reservation[], reservation: Reservation): Reservation[] {
     return list.filter(x => !sameReservationTarget(x, reservation));
+}
+
+// ---------------------------------------------------------------
+// 録画予約の渡し先 (EDCB / 内部録画)。
+// 既定はEDCBへ渡し、チューナー管理と録画実行はEDCB側に任せる。
+// internalを明示した場合だけ従来どおり開始時刻にTVTest録画を開始する。
+// ---------------------------------------------------------------
+
+export type RecordingBackend = "edcb" | "internal";
+
+export function resolveRecordingBackend(value: unknown): RecordingBackend {
+    return typeof value === "string" && value.trim().toLowerCase() === "internal"
+        ? "internal" : "edcb";
+}
+
+// EDCBへ渡す1回分を特定するキー。開始・長さが変われば別キーになり、
+// 渡し済みキーと食い違う場合は stale (要再確認) として扱う。
+export function edcbDispatchKey(r: Reservation): string | null {
+    if (r.kind !== "record" || r.startTimeUnixMillis == null) {
+        return null;
+    }
+    return [
+        r.originalNetworkId, r.transportStreamId, r.serviceId,
+        r.eventId ?? "", r.timed ? "timed" : "",
+        r.startTimeUnixMillis, r.durationSeconds ?? DEFAULT_RECORD_DURATION_SECONDS,
+    ].join(":");
+}
+
+export type EdcbDispatchDecision =
+    | "dispatch"          // 今すぐEDCBへ渡す
+    | "already-dispatched" // 同じ回を渡し済み
+    | "stale"             // 渡した後に開始・長さが変わった
+    | "awaiting-next"     // シリーズの次回が未確定
+    | "unschedulable"     // 開始時刻が無く渡せない単発予約
+    | "expired"           // 終了済み
+    | "internal"          // 内部録画モード
+    | "not-record";       // 視聴予約
+
+export function edcbDispatchDecision(
+    r: Reservation, backend: RecordingBackend, nowMillis: number,
+): EdcbDispatchDecision {
+    if (r.kind !== "record") {
+        return "not-record";
+    }
+    if (backend === "internal") {
+        return "internal";
+    }
+    if (r.startTimeUnixMillis == null) {
+        return r.series || r.seriesId != null ? "awaiting-next" : "unschedulable";
+    }
+    const end = r.startTimeUnixMillis
+        + (r.durationSeconds ?? DEFAULT_RECORD_DURATION_SECONDS) * 1000;
+    if (end <= nowMillis || (r.expireTimeUnixMillis != null && r.expireTimeUnixMillis < nowMillis)) {
+        return "expired";
+    }
+    const key = edcbDispatchKey(r);
+    if (key != null && r.edcbDispatchKey === key
+        && (r.edcbStatus === "dispatched" || r.edcbStatus === "stale")) {
+        return "already-dispatched";
+    }
+    if (key != null && r.edcbDispatchKey != null && r.edcbDispatchKey !== ""
+        && r.edcbDispatchKey !== key && r.edcbStatus === "dispatched") {
+        // 同じ予約のまま時刻が動いた。サーバー側の旧予約と二重になるため
+        // 自動では渡し直さず、staleとして見える形にする。ただしシリーズで
+        // 次回 (別イベント) が確定した場合は新しい回として渡す。
+        const parts = r.edcbDispatchKey.split(":");
+        const dispatchedEvent = parts[3];
+        const currentEvent = String(r.eventId ?? "");
+        const dispatchedStart = Number(parts[5]);
+        // シリーズの次回はイベントIDが再利用されることがあるため、
+        // 開始が前回より後なら新しい回として渡す。
+        const isSeriesNext = (r.series || r.seriesId != null)
+            && Number.isFinite(dispatchedStart)
+            && r.startTimeUnixMillis > dispatchedStart;
+        if (dispatchedEvent === currentEvent && !isSeriesNext) {
+            return "stale";
+        }
+    }
+    return "dispatch";
 }
 
 export type CompanionMessage = {
