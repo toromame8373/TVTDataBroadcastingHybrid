@@ -520,6 +520,10 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     // 「すべて削除」: HTML5ストレージ・予約・Greg・UDNを即時削除し、
     // WebView2プロファイルは無効化時削除を予約する。結果をreportに明示する。
     bool DeleteAllSavedData(std::wstring& report);
+    // DRCS (外字グリフ) キャッシュの保存先ディレクトリを確保する。
+    // 現状ネイティブ側へ実グリフが供給される経路は無い (字幕描画は
+    // ブラウザ側) ため、保存先の確保と「すべて削除」対象化までを行う。
+    std::filesystem::path EnsureDrcsCacheDirectory();
     // キュー溢れを呼び出し側へ返す版 (既存QueueCompanionMessageは互換のため残す)。
     bool TryQueueCompanionMessage(const nlohmann::json& message);
     std::string GetOrCreateCompanionUdn();
@@ -2192,6 +2196,7 @@ bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
         // カードIDの読み取りを先に(別スレッドで)開始しておく
         this->StartReadCardIdAsync();
         this->LoadReservations();
+        this->EnsureDrcsCacheDirectory();
         // DIAL用UDNは固定文字列にせず、永続化した一意な値を用意する
         // (inl側のdescription.xml/USNがこれを参照する前提)。
         if (this->GetIniItem(L"CompanionPort", 0) > 0)
@@ -3717,6 +3722,19 @@ std::optional<std::string> CDataBroadcastingWV2::GetHtml5StorageEntry(const std:
     return std::nullopt;
 }
 
+std::filesystem::path CDataBroadcastingWV2::EnsureDrcsCacheDirectory()
+{
+    auto directory = std::filesystem::path(this->baseDirectory) / L"drcs-cache";
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec)
+    {
+        this->m_pApp->AddLog((L"DRCSキャッシュ用ディレクトリを作成できませんでした: " + directory.wstring()).c_str(),
+            TVTest::LOG_TYPE_WARNING);
+    }
+    return directory;
+}
+
 bool CDataBroadcastingWV2::DeleteAllSavedData(std::wstring& report)
 {
     report.clear();
@@ -3773,6 +3791,21 @@ bool CDataBroadcastingWV2::DeleteAllSavedData(std::wstring& report)
         }
     }
     addLine(L"視聴履歴を削除しました。");
+    // DRCSキャッシュ (保存先のみ確保している段階でも削除対象に含める)
+    {
+        std::error_code ec;
+        auto directory = std::filesystem::path(this->baseDirectory) / L"drcs-cache";
+        if (std::filesystem::exists(directory, ec))
+        {
+            std::filesystem::remove_all(directory, ec);
+            if (ec)
+            {
+                ok = false;
+                addLine(L"削除できませんでした: " + directory.wstring());
+            }
+        }
+    }
+    addLine(L"DRCSキャッシュを削除しました。");
     // DIAL用UDN (次回起動時に再生成される)
     this->companionUdn.clear();
     {

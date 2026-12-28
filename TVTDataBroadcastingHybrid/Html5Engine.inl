@@ -2662,6 +2662,8 @@ nlohmann::json CDataBroadcastingWV2::CompanionStatus()
         { "transportStreamId", (int)this->currentChannel.TransportStreamID },
         { "serviceId", (int)this->currentService.ServiceID },
         { "reservations", reservationCount },
+        { "drcsCacheReady", std::filesystem::exists(
+            std::filesystem::path(this->baseDirectory) / L"drcs-cache") },
     };
     for (auto&& [key, value] : this->ReceiverSettingsJson().items())
     {
@@ -3914,6 +3916,10 @@ nlohmann::json CDataBroadcastingWV2::RecordingsJson()
 void CDataBroadcastingWV2::ShowInfoList(
     const std::string& title, const nlohmann::json& lines, int timeoutMs)
 {
+    // 番組名等の文字列はTVTest APIがUnicodeへデコード済みのものを
+    // そのまま渡す。ARIB外字の変換は表示を担うブラウザ側で行い、
+    // ネイティブ側で二重変換しない (ネイティブ単独で番組名を描画する
+    // 経路は無い)。
     if (!this->webView)
     {
         return;
