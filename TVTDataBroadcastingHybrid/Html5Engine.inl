@@ -238,7 +238,8 @@ static std::wstring& Html5BaseUserAgentStorage()
 
 static bool ContainsOurUserAgentMarker(const std::wstring& userAgent)
 {
-    return userAgent.find(L"Hybridcast/") != std::wstring::npos
+    return userAgent.find(L"EPG/1.0") != std::wstring::npos
+        || userAgent.find(L"Hybridcast/") != std::wstring::npos
         || userAgent.find(L"A-PAB/") != std::wstring::npos
         || userAgent.find(L"DataBroadcastBrowser/") != std::wstring::npos
         || userAgent.find(L"TVTDataBroadcastingHybrid/") != std::wstring::npos;
@@ -300,6 +301,12 @@ static std::wstring ResolveHtml5UserAgent(const std::string& profile, const std:
     const GetIniStringFunc& getIni, const BuildUserAgentFunc& buildUserAgent)
 {
     auto normalizedProfile = NormalizeProfile(profile);
+    if (normalizedProfile == "epg")
+    {
+        // EPG用途はHtml5UserAgent等の上書き対象外。EpgUserAgentの上書きは
+        // BuildUserAgent側で処理する。
+        return buildUserAgent(normalizedProfile, baseUserAgent);
+    }
     auto overrideUserAgent = NormalizeUserAgentOverride(normalizedProfile == "bs4k"
         ? getIni(L"Html5UserAgentBS4K", L"")
         : getIni(L"Html5UserAgent", L""));
@@ -387,6 +394,25 @@ void CDataBroadcastingWV2::InitHtml5()
     this->html5Enabled = BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"EnableHybridcast", L"1"), true);
 }
 
+// iniの受信機設定をWebView向けconfigにまとめる。
+// キー名と値の正規化はブラウザ側と合わせる (trim + 小文字化、既定値は
+// 従来動作を壊さない側)。EPG用User-Agentは解決済みの値を渡す。
+// なおTVTest本体がEPG取得に使うUser-Agentはプラグインからは制御できず、
+// ここで公開するのはプラグイン自身がEPG用途のHTTP取得を行う場合と
+// ブラウザ側が使うための値である。
+nlohmann::json CDataBroadcastingWV2::ReceiverSettingsJson()
+{
+    return {
+        { "fontAssignmentMode", wstrToUTF8String(BroadcastSettings::NormalizeFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")).c_str()) },
+        { "captionLanguage", wstrToUTF8String(BroadcastSettings::NormalizeCaptionLanguage(this->GetIniItem(L"CaptionLanguage", L"ja")).c_str()) },
+        { "captionAudioMode", wstrToUTF8String(BroadcastSettings::NormalizeCaptionAudioMode(this->GetIniItem(L"CaptionAudioMode", L"main")).c_str()) },
+        { "audioGuide", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"AudioGuide", L"0"), false) },
+        { "accessibilityCaptionScale", BroadcastSettings::ParseAccessibilityCaptionScale(this->GetIniItem(L"AccessibilityCaptionScale", L"100")) },
+        { "accessibilityHighContrast", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"AccessibilityHighContrast", L"0"), false) },
+        { "epgUserAgent", wstrToUTF8String(this->BuildUserAgent("epg", Html5BaseUserAgentStorage()).c_str()) },
+    };
+}
+
 void CDataBroadcastingWV2::SendHtml5Config()
 {
     if (!this->webView)
@@ -459,6 +485,10 @@ void CDataBroadcastingWV2::SendHtml5Config()
         { "reservations", reservations },
         { "deviceIdentifiers", BuildDeviceIdentifiersJson(this->GetIniItem(L"DeviceIdentifier", L""), cardId) },
     };
+    for (auto&& [key, value] : this->ReceiverSettingsJson().items())
+    {
+        msg[key] = value;
+    }
     this->webView->PostWebMessageAsJson(utf8StrToWString(msg.dump().c_str()).c_str());
 }
 
@@ -634,6 +664,10 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
         { "fontBaseUrl", "https://tvtdatabroadcastinghybrid.invalid/dist/" },
         { "debug", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"Html5Debug", L"0"), false) },
     };
+    for (auto&& [key, value] : this->ReceiverSettingsJson().items())
+    {
+        config[key] = value;
+    }
     if (this->html5Unmanaged)
     {
         // exitFromManagedState後は放送マネージド状態ではない
@@ -2217,6 +2251,141 @@ void CDataBroadcastingWV2::CheckReservations()
     }
 }
 
+// CaptionAudioMode (主/副音声) の適用。
+// iniに明示された場合だけ、番組ごとに一度、現在番組のEPG音声構成
+// (主音声フラグ・デュアルモノラル) から選択先を決めて
+// MESSAGE_SELECTAUDIO相当 (SelectAudio) で切り替える。
+// 明示が無い既定 (main) では従来どおりユーザーの音声選択に触れない。
+// 字幕言語 (CaptionLanguage) は字幕ストリーム自体を選ぶAPIが
+// TVTestプラグインAPIに無いため、設定保持とconfig公開までとし、
+// 実際の字幕選択はブラウザ側の字幕描画に委ねる。
+void CDataBroadcastingWV2::ApplyCaptionAudioMode()
+{
+    auto configured = BroadcastSettings::TrimBroadcastSetting(this->GetIniItem(L"CaptionAudioMode", L""));
+    if (configured.empty() || !this->currentService.ServiceID)
+    {
+        return;
+    }
+    auto mode = BroadcastSettings::NormalizeCaptionAudioMode(configured);
+    // 番組 (サービス+イベント) ごとに一度だけ適用し、手動の音声切替と
+    // 毎秒取り合わないようにする。
+    TVTest::ProgramInfo program = {};
+    program.Size = sizeof(program);
+    int eventId = this->m_pApp->GetCurrentProgramInfo(&program, false) ? (int)program.EventID : -1;
+    auto key = std::to_string((int)this->currentChannel.NetworkID) + "/"
+        + std::to_string((int)this->currentService.ServiceID) + "/"
+        + std::to_string(eventId) + "/" + wstrToUTF8String(mode.c_str());
+    if (key == this->captionAudioAppliedKey)
+    {
+        return;
+    }
+    this->captionAudioAppliedKey = key;
+
+    bool applied = false;
+    if (auto* event = this->m_pApp->GetCurrentEpgEventInfo(0, false))
+    {
+        const TVTest::EpgEventAudioInfo* mainAudio = nullptr;
+        const TVTest::EpgEventAudioInfo* subAudio = nullptr;
+        const TVTest::EpgEventAudioInfo* dualMono = nullptr;
+        for (int i = 0; i < event->AudioListLength && event->AudioList; i++)
+        {
+            auto* audio = event->AudioList[i];
+            if (!audio)
+            {
+                continue;
+            }
+            if (audio->ComponentType == 2)
+            {
+                if (!dualMono)
+                {
+                    dualMono = audio;
+                }
+            }
+            if (audio->Flags & TVTest::EPG_EVENT_AUDIO_FLAG_MAINCOMPONENT)
+            {
+                if (!mainAudio)
+                {
+                    mainAudio = audio;
+                }
+            }
+            else if (!subAudio)
+            {
+                subAudio = audio;
+            }
+        }
+        auto select = [this, &applied](const TVTest::EpgEventAudioInfo* audio,
+            TVTest::DualMonoChannel channel) {
+            if (!audio)
+            {
+                return;
+            }
+            Audio selection;
+            selection.componentId = audio->ComponentTag;
+            if (channel != TVTest::DUAL_MONO_CHANNEL_INVALID)
+            {
+                selection.dualMonoChannel = channel;
+            }
+            this->SelectAudio(selection);
+            applied = true;
+        };
+        if (mode == L"sub")
+        {
+            if (subAudio && subAudio != dualMono)
+            {
+                select(subAudio, TVTest::DUAL_MONO_CHANNEL_INVALID);
+            }
+            else
+            {
+                select(dualMono, TVTest::DUAL_MONO_CHANNEL_SUB);
+            }
+        }
+        else if (mode == L"main-sub")
+        {
+            if (dualMono)
+            {
+                select(dualMono, TVTest::DUAL_MONO_CHANNEL_BOTH);
+            }
+            else
+            {
+                select(mainAudio, TVTest::DUAL_MONO_CHANNEL_INVALID);
+            }
+        }
+        else
+        {
+            if (dualMono && (!mainAudio || mainAudio == dualMono))
+            {
+                select(dualMono, TVTest::DUAL_MONO_CHANNEL_MAIN);
+            }
+            else
+            {
+                select(mainAudio, TVTest::DUAL_MONO_CHANNEL_INVALID);
+            }
+        }
+        this->m_pApp->FreeEpgEventInfo(event);
+    }
+    if (!applied)
+    {
+        // EPG音声構成が取れない場合はインデックスで近似する。
+        // 主+副はインデックスでは表現できないため触らない。
+        int count = this->m_pApp->GetAudioStreamCount();
+        if (mode == L"sub" && count > 1)
+        {
+            applied = this->m_pApp->SetAudioStream(1);
+        }
+        else if (mode == L"main" && count > 0)
+        {
+            applied = this->m_pApp->SetAudioStream(0);
+        }
+    }
+    if (applied)
+    {
+        // 適用した音声を「主音声」として扱い、BML側の一時切替から
+        // 戻る先もこの選択にする。
+        this->isPlayingMainAudio = true;
+        this->UpdateAudioStream();
+    }
+}
+
 // User-Agentの先頭に置く製品トークン用に空白をハイフンへ寄せる
 static std::wstring UserAgentProductToken(std::wstring value)
 {
@@ -2246,14 +2415,35 @@ std::wstring CDataBroadcastingWV2::BuildUserAgent(const std::string& profile, co
     auto normalizedProfile = NormalizeProfile(profile);
     bool bs4k = normalizedProfile == "bs4k";
     bool bml = normalizedProfile == "bml";
-    std::wstring serviceName = bs4k ? L"A-PAB" : bml ? L"BML" : L"Hybridcast";
+    bool epg = normalizedProfile == "epg";
+    if (epg)
+    {
+        // EPG専用User-Agent。ini EpgUserAgentの上書きが最優先。
+        // 上書きが無ければEPG/1.0トークン形式で組み立てる。
+        // プラグイン自身にEPG用途のHTTP取得経路は現状無いため、この値は
+        // config/statusで公開するに留まる。TVTest本体のEPG取得に使われる
+        // User-Agentはプラグインからは制御できない。
+        auto overrideUserAgent = NormalizeUserAgentOverride(this->GetIniItem(L"EpgUserAgent", L""));
+        if (!overrideUserAgent.empty())
+        {
+            return overrideUserAgent;
+        }
+        std::wstring result = baseUserAgent;
+        if (!result.empty())
+        {
+            result += L" ";
+        }
+        result += L"EPG/1.0 (" + maker + L";" + model + L";TVTDataBroadcastingHybrid;" + browserVersion + L";)";
+        return result;
+    }
+    std::wstring serviceName = bs4k ? L"A-PAB" : bml ? L"BML" : epg ? L"EPG" : L"Hybridcast";
     std::wstring resolution = bs4k ? L"4K,4K" : L"HD,4K";
-    auto serviceVersion = [&serviceVersionSetting, &browserVersion, &format, bs4k, bml]() {
+    auto serviceVersion = [&serviceVersionSetting, &browserVersion, &format, bs4k, bml, epg]() {
         if (!serviceVersionSetting.empty())
         {
             return serviceVersionSetting;
         }
-        if (format != L"detailed" && format != L"token" && format != L"legacy" && !bs4k && !bml)
+        if (format != L"detailed" && format != L"token" && format != L"legacy" && !bs4k && !bml && !epg)
         {
             return browserVersion;
         }
@@ -2460,7 +2650,7 @@ nlohmann::json CDataBroadcastingWV2::CompanionStatus()
         std::lock_guard<std::mutex> lock(this->reservationsMutex);
         reservationCount = this->reservations.size();
     }
-    return {
+    nlohmann::json status = {
         { "type", "status" },
         { "html5Active", this->html5Active },
         { "originalNetworkId", (int)this->currentChannel.NetworkID },
@@ -2468,6 +2658,11 @@ nlohmann::json CDataBroadcastingWV2::CompanionStatus()
         { "serviceId", (int)this->currentService.ServiceID },
         { "reservations", reservationCount },
     };
+    for (auto&& [key, value] : this->ReceiverSettingsJson().items())
+    {
+        status[key] = value;
+    }
+    return status;
 }
 
 // ---------------------------------------------------------------

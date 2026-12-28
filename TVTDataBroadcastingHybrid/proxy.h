@@ -88,6 +88,65 @@ namespace BroadcastSettings
         }
         return defaultValue;
     }
+
+    // CaptionLanguage: a language tag such as "ja" (default) or "en".
+    // Trimmed and lower-cased; anything that is not a short
+    // letters/digits/hyphen tag falls back to "ja".
+    inline std::wstring NormalizeCaptionLanguage(const std::wstring& value)
+    {
+        auto normalized = NormalizeBroadcastSetting(value);
+        if (normalized.empty() || normalized.size() > 16)
+        {
+            return L"ja";
+        }
+        for (auto c : normalized)
+        {
+            bool ok = (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-';
+            if (!ok)
+            {
+                return L"ja";
+            }
+        }
+        return normalized;
+    }
+
+    // CaptionAudioMode: "main" (default), "sub" or "main-sub".
+    // Trimmed and case-insensitive; unknown values fall back to "main".
+    inline std::wstring NormalizeCaptionAudioMode(const std::wstring& value)
+    {
+        auto normalized = NormalizeBroadcastSetting(value);
+        if (normalized == L"sub")
+        {
+            return L"sub";
+        }
+        if (normalized == L"main-sub" || normalized == L"main_sub" || normalized == L"both")
+        {
+            return L"main-sub";
+        }
+        return L"main";
+    }
+
+    // AccessibilityCaptionScale: percent, default 100, clamped to 50-200.
+    // Non-numeric values fall back to 100.
+    inline int ParseAccessibilityCaptionScale(const std::wstring& value)
+    {
+        auto normalized = TrimBroadcastSetting(value);
+        wchar_t* end = nullptr;
+        long parsed = wcstol(normalized.c_str(), &end, 10);
+        if (end == normalized.c_str() || end == nullptr || *end != L'\0')
+        {
+            return 100;
+        }
+        if (parsed < 50)
+        {
+            return 50;
+        }
+        if (parsed > 200)
+        {
+            return 200;
+        }
+        return (int)parsed;
+    }
 }
 
 class ProxySession

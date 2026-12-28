@@ -573,6 +573,13 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     void ReplaceReservations(const nlohmann::json& value);
     void CheckReservations();
     std::wstring BuildUserAgent(const std::string& profile, const std::wstring& baseUserAgent);
+    // iniの受信機設定 (フォント割当・字幕言語/主副・音声ガイド・
+    // アクセシビリティ・EPG用User-Agent) をWebView向けconfig JSONにする。
+    nlohmann::json ReceiverSettingsJson();
+    // CaptionAudioModeがiniに明示されている場合だけ、現在番組の音声構成に
+    // 応じて主/副音声の選択を試みる (番組ごとに一度だけ)。
+    void ApplyCaptionAudioMode();
+    std::string captionAudioAppliedKey;
     // 外部端末連携 (既定では無効)
     std::atomic<bool> companionRunning{ false };
     std::thread companionThread;
@@ -1027,6 +1034,7 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
             }
             pThis->CheckDB4K();
             pThis->CheckReservations();
+            pThis->ApplyCaptionAudioMode();
             pThis->RefreshReceiverSnapshot(false);
             break;
         }
@@ -2444,6 +2452,13 @@ void CDataBroadcastingWV2::UpdateCaptionState(bool showIndicator)
         { "existent", this->captionExistent },
         // HTML5表示中かどうか。BML字幕を重ねてよいかの判定材料。
         { "html5Active", this->html5Active },
+        // 字幕まわりの受信機設定 (ini)。字幕言語の選択自体は
+        // ブラウザ側の字幕描画で行う。
+        { "captionLanguage", wstrToUTF8String(BroadcastSettings::NormalizeCaptionLanguage(this->GetIniItem(L"CaptionLanguage", L"ja")).c_str()) },
+        { "captionAudioMode", wstrToUTF8String(BroadcastSettings::NormalizeCaptionAudioMode(this->GetIniItem(L"CaptionAudioMode", L"main")).c_str()) },
+        { "audioGuide", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"AudioGuide", L"0"), false) },
+        { "accessibilityCaptionScale", BroadcastSettings::ParseAccessibilityCaptionScale(this->GetIniItem(L"AccessibilityCaptionScale", L"100")) },
+        { "accessibilityHighContrast", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"AccessibilityHighContrast", L"0"), false) },
     };
     if (this->webView)
     {
