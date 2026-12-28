@@ -75,12 +75,19 @@ HRESULT NVRAMSettingsDialog::ReadNVRAM(std::function<HRESULT(HRESULT, nlohmann::
     // メッセージで通信するのは面倒なのでこうする
     ss << "window.sendMessage(" << msg << ")";
     auto ws = utf8StrToWString(ss.str().c_str());
+    if (!this->webView)
+    {
+        return E_POINTER;
+    }
     return this->webView->ExecuteScript(ws.c_str(), Microsoft::WRL::Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
         [callback](HRESULT result, LPCWSTR resultObjectAsJson) -> HRESULT {
-        if (SUCCEEDED(result))
+        if (SUCCEEDED(result) && resultObjectAsJson)
         {
-            auto json = nlohmann::json::parse(wstrToUTF8String(resultObjectAsJson));
-            return callback(result, json);
+            auto json = nlohmann::json::parse(wstrToUTF8String(resultObjectAsJson), nullptr, false);
+            if (json.is_object())
+            {
+                return callback(result, json);
+            }
         }
         return S_OK;
     }).Get());
@@ -248,15 +255,42 @@ INT_PTR CALLBACK NVRAMSettingsDialog::DlgProc(HWND hDlg, UINT uMsg, WPARAM wPara
         }
         else if (LOWORD(wParam) == IDC_BUTTON_DELETE_NVRAM)
         {
-            if (MessageBoxW(hDlg, L"保存領域をすべて削除しますか?", L"TVTDataBroadcastingHybrid", MB_YESNO | MB_ICONQUESTION) == IDYES)
+            if (MessageBoxW(hDlg,
+                    L"保存領域をすべて削除しますか?\n"
+                    L"BML保存領域、HTML5ストレージ (共通・事業者専用・証明書領域)、\n"
+                    L"視聴・録画予約、Greg、外部端末連携の識別子が対象です。\n"
+                    L"WebView2プロファイルはプラグイン無効化時に削除されます。",
+                    L"TVTDataBroadcastingHybrid", MB_YESNO | MB_ICONQUESTION) == IDYES)
             {
-                nlohmann::json msg{
-                    { "type", "nvramDelete" },
-                };
-                std::ostringstream ss;
-                ss << msg;
-                auto ws = utf8StrToWString(ss.str().c_str());
-                pThis->webView->PostWebMessageAsJson(ws.c_str());
+                std::wstring report;
+                bool ok = true;
+                if (pThis->deleteAllCallback)
+                {
+                    ok = pThis->deleteAllCallback(report);
+                }
+                else
+                {
+                    ok = false;
+                    report = L"HTML5ストレージ・予約・Greg・WebView2プロファイルの削除先が接続されていません。BML保存領域のみ削除します。";
+                }
+                if (pThis->webView)
+                {
+                    nlohmann::json msg{
+                        { "type", "nvramDelete" },
+                    };
+                    std::ostringstream ss;
+                    ss << msg;
+                    auto ws = utf8StrToWString(ss.str().c_str());
+                    pThis->webView->PostWebMessageAsJson(ws.c_str());
+                }
+                else
+                {
+                    ok = false;
+                    if (!report.empty()) report += L"\n";
+                    report += L"BML保存領域はWebViewが無いため削除メッセージを送れませんでした。";
+                }
+                MessageBoxW(hDlg, report.c_str(), L"TVTDataBroadcastingHybrid",
+                    MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
                 EndDialog(hDlg, IDCANCEL);
             }
             else

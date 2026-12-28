@@ -20,6 +20,23 @@
 #include <thread>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <fstream>
+#include <cctype>
+#include <cstddef>
+#include <cstring>
+#include <objbase.h>
+
+// リモコンダイアログのコントロールID (1000-1051) と重ならないコマンド専用ID。
+// resource.hは変更しないため、ここで定義する (TVTestコマンドとして登録する)。
+#define IDC_KEY_VCR_PLAY 1100
+#define IDC_KEY_VCR_PAUSE 1101
+#define IDC_KEY_VCR_PLAY_PAUSE 1102
+#define IDC_KEY_VCR_STOP 1103
+#define IDC_KEY_VCR_FAST_FWD 1104
+#define IDC_KEY_VCR_REWIND 1105
+#define IDC_KEY_VCR_TRACK_NEXT 1106
+#define IDC_KEY_VCR_TRACK_PREV 1107
+#define IDC_STOP_HTML5 1108
 #pragma comment(lib, "winscard.lib")
 #pragma comment(lib, "ws2_32.lib")
 
@@ -439,6 +456,70 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     bool bmlInvisible = false;
     std::map<std::string, std::string> html5Storage;
     bool html5StorageLoaded = false;
+    // --- 監査指摘対応で追加した状態・ヘルパー (既存シグネチャ・RPC名・ini名は不変) ---
+    // HTML5生成・遷移の世代トークン。生成中停止・サービス切替・無効化で進め、
+    // 古い世代のコールバックが後から表示を復活させないようにする。
+    // Html5Engine.inl側はCreateHtml5WebView/NavigateHtml5で捕捉・照合すること。
+    uint64_t html5Generation = 0;
+    bool html5StopRequested = false;
+    // 手動終了したアプリケーションのキー (profile|organizationId|applicationId|url)。
+    // 同一キーのAUTOSTART再起動だけを抑止し、URL変更・サービス切替・明示起動で解除する。
+    std::string html5ManualStopKey;
+    // BML側から通知される字幕存在フラグ (未通知の間はfalse)。
+    bool captionExistent = false;
+    // 実カードから読み取ったCA_system_id (-1: 未取得)。識別子のみで鍵・復号には触れない。
+    std::atomic<int> caSystemId{ -1 };
+    // ストレージ領域の明示分離。証明書領域はキー名の文字列では判定せず、
+    // 呼び出し側が明示した領域 (または旧certファイル由来) でのみ決まる。
+    enum class Html5StorageArea { Common = 0, Local = 1, Cert = 2, Volatile = 3 };
+    std::map<std::string, Html5StorageArea> html5StorageAreas;
+    // greg/uregの正本 (不揮発化しない)。BML側・ランタイム側のキャッシュは
+    // ここへ委譲するのが単一正本化の前提 (TS/inl側の連携変更が必要)。
+    std::map<std::string, std::string> html5Greg;
+    // WebView2プロファイルは使用中削除できないため、無効化時に削除する予約。
+    bool pendingWebView2ProfileDelete = false;
+    std::string companionUdn;
+    std::string db4kLastStatus;
+    bool db4kAbiChecked = false;
+    std::string db4kAbiReport;
+    uint64_t BumpHtml5Generation();
+    bool IsCurrentHtml5Generation(uint64_t generation) const;
+    static std::string Html5LaunchKey(const nlohmann::json& launch);
+    void MarkHtml5ManuallyStopped();
+    bool IsHtml5AutoStartSuppressed(const nlohmann::json& launch) const;
+    void ClearHtml5AutoStartSuppression();
+    bool IsHtml5KeyRefused(const std::string& name);
+    int GetHtml5EventMask();
+    int GetCASystemId() const;
+    bool ValidateHtml5KeyCodeOverride(const std::string& name, int value) const;
+    // 平文JSON等の書き込みをtemp+renameでアトミック化する。
+    bool WriteTextFileAtomically(const std::filesystem::path& path, const std::string& content, std::wstring* error = nullptr);
+    // 破損ファイルを黙って捨てず、時刻付き名前に退避する。
+    bool BackupCorruptFile(const std::filesystem::path& path, std::wstring* backupPath = nullptr);
+    // JSON読み込み。破損時は退避してログに残し、falseを返す (existedで不在と区別)。
+    bool ReadJsonFileWithCorruptBackup(const std::filesystem::path& path, nlohmann::json& out, bool& existed);
+    Html5StorageArea ClassifyHtml5StorageKey(const std::string& key, const std::string& explicitArea) const;
+    void SetHtml5StorageEntry(const std::string& key, const std::string& value, Html5StorageArea area);
+    bool RemoveHtml5StorageEntry(const std::string& key);
+    std::optional<std::string> GetHtml5StorageEntry(const std::string& key) const;
+    // 「すべて削除」: HTML5ストレージ・予約・Greg・UDNを即時削除し、
+    // WebView2プロファイルは無効化時削除を予約する。結果をreportに明示する。
+    bool DeleteAllSavedData(std::wstring& report);
+    // キュー溢れを呼び出し側へ返す版 (既存QueueCompanionMessageは互換のため残す)。
+    bool TryQueueCompanionMessage(const nlohmann::json& message);
+    std::string GetOrCreateCompanionUdn();
+    std::string ResolveCompanionAdvertiseAddress(const std::string& bindAddress, const std::string& configured) const;
+    bool ValidateCompanionMessage(const nlohmann::json& message, std::string& error) const;
+    static bool IsCompanionLoopbackAddress(const std::string& address);
+    int GetDB4KPendingTimeoutMs();
+    bool CheckDB4KModuleAbi(HMODULE module, std::string& report);
+    std::optional<std::string> ChooseUniqueDB4KFile(const std::string& fileList, const std::string& requestedPath) const;
+    void SetDB4KStatus(const std::string& status);
+    std::string GetDB4KStatus() const;
+    bool ValidateReservationForStorage(const nlohmann::json& reservation, std::string& error) const;
+    nlohmann::json FindReservationConflicts(const nlohmann::json& list) const;
+    static bool IsSeriesReservation(const nlohmann::json& reservation);
+    static std::optional<long long> ReservationTimeMillis(const nlohmann::json& reservation, const char* key);
     void InitHtml5();
     void SendHtml5Config();
     // 挿入中のB-CASカードからカードIDを読み取る (STD-B24 getIRDID(5)用)
@@ -646,6 +727,14 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
     {
         this->currentServiceIsOneSeg = false;
         this->packetQueue.clear();
+        // サービスが変われば手動終了の抑止は解除し、旧サービスの
+        // 生成中コールバックは世代トークンで無効化する。
+        this->ClearHtml5AutoStartSuppression();
+        this->BumpHtml5Generation();
+        if (this->html5Creating)
+        {
+            this->html5StopRequested = true;
+        }
         if (this->html5Active)
         {
             // service_bound_flag: サービスの切り替えでアプリケーションは終了する
@@ -762,6 +851,17 @@ bool CDataBroadcastingWV2::Initialize()
     m_pApp->RegisterCommand(IDC_TOGGLE_CAPTION, L"ToggleCaption", L"字幕表示/非表示切替");
     m_pApp->RegisterCommand(IDC_SHOW_REMOTE_CONTROL, L"ShowRemoteControl", L"リモコン表示");
     m_pApp->RegisterCommand(IDC_TASKMANAGER, L"TaskManager", L"タスクマネージャー");
+    // VCRキー (HTML5アプリケーション向け。キーセットにVCRが含まれる場合のみ送る)
+    m_pApp->RegisterCommand(IDC_KEY_VCR_PLAY, L"VcrPlay", L"再生");
+    m_pApp->RegisterCommand(IDC_KEY_VCR_PAUSE, L"VcrPause", L"一時停止");
+    m_pApp->RegisterCommand(IDC_KEY_VCR_PLAY_PAUSE, L"VcrPlayPause", L"再生/一時停止");
+    m_pApp->RegisterCommand(IDC_KEY_VCR_STOP, L"VcrStop", L"停止");
+    m_pApp->RegisterCommand(IDC_KEY_VCR_FAST_FWD, L"VcrFastFwd", L"早送り");
+    m_pApp->RegisterCommand(IDC_KEY_VCR_REWIND, L"VcrRewind", L"巻き戻し");
+    m_pApp->RegisterCommand(IDC_KEY_VCR_TRACK_NEXT, L"VcrTrackNext", L"次へ");
+    m_pApp->RegisterCommand(IDC_KEY_VCR_TRACK_PREV, L"VcrTrackPrev", L"前へ");
+    // HTML5アプリケーションの手動終了 (AUTOSTARTの即再起動を抑止する)
+    m_pApp->RegisterCommand(IDC_STOP_HTML5, L"StopHtml5", L"HTML5アプリ終了");
     m_pApp->RegisterPluginIconFromResource(g_hinstDLL, MAKEINTRESOURCEW(IDB_PLUGIN));
     TVTest::PanelItemInfo panel = {};
     panel.Size = sizeof(panel);
@@ -1382,7 +1482,11 @@ void CDataBroadcastingWV2::InitWebView2()
                 {
                     auto messageUTF8 = wstrToUTF8String(message.get());
 
-                    auto a = nlohmann::json::parse(messageUTF8);
+                    auto a = nlohmann::json::parse(messageUTF8, nullptr, false);
+                    if (!a.is_object() || !a.contains("type") || !a["type"].is_string())
+                    {
+                        return S_OK;
+                    }
                     auto type = a["type"].get<std::string>();
                     if (type == "videoChanged")
                     {
@@ -1434,17 +1538,67 @@ void CDataBroadcastingWV2::InitWebView2()
                     }
                     else if (type == "launchHtml5")
                     {
-                        this->LaunchHtml5(a);
+                        // autoStart:true はAUTOSTART経由。手動終了直後の同一アプリは
+                        // 即再起動させない。autoStart:false は明示起動として抑止を解除する。
+                        // フィールドが無い旧TSからの起動は従来どおり通す (後方互換)。
+                        bool autoStartField = a.contains("autoStart") && a["autoStart"].is_boolean();
+                        if (autoStartField && a["autoStart"].get<bool>() && this->IsHtml5AutoStartSuppressed(a))
+                        {
+                            this->m_pApp->AddLog(L"手動終了したHTML5アプリケーションの自動再起動を抑止しました。", TVTest::LOG_TYPE_INFORMATION);
+                        }
+                        else
+                        {
+                            if (autoStartField && !a["autoStart"].get<bool>())
+                            {
+                                this->ClearHtml5AutoStartSuppression();
+                            }
+                            this->html5StopRequested = false;
+                            this->LaunchHtml5(a);
+                        }
                     }
                     else if (type == "reservationReplace")
                     {
-                        this->ReplaceReservations(a.value("reservations", nlohmann::json::array()));
+                        // 配列でない値で既存予約を全消去しない (照会・置換の正直さ)。
+                        if (a.contains("reservations") && a["reservations"].is_array())
+                        {
+                            this->ReplaceReservations(a["reservations"]);
+                        }
+                        else
+                        {
+                            this->m_pApp->AddLog(L"予約置換メッセージが不正なため、既存の予約を保持しました。", TVTest::LOG_TYPE_WARNING);
+                        }
                     }
                     else if (type == "killHtml5")
                     {
+                        auto reason = (a.contains("reason") && a["reason"].is_string())
+                            ? a["reason"].get<std::string>() : std::string();
+                        if (reason == "manual")
+                        {
+                            this->MarkHtml5ManuallyStopped();
+                        }
                         if (this->html5Active)
                         {
                             this->StopHtml5(false);
+                        }
+                        else if (this->html5Creating)
+                        {
+                            // 生成中の停止: 世代を進めて完了コールバックを無効化する
+                            // (inl側で世代照合が前提)。
+                            this->html5StopRequested = true;
+                            this->BumpHtml5Generation();
+                        }
+                    }
+                    else if (type == "captionExistent" || type == "isCaptionExistent")
+                    {
+                        // BML側が字幕の存在を通知する。HTML5側の
+                        // isCaptionExistent常時false是正の材料にする。
+                        if (a.contains("existent") && a["existent"].is_boolean())
+                        {
+                            this->captionExistent = a["existent"].get<bool>();
+                            this->PostToHtml5({
+                                { "type", "captionExistent" },
+                                { "existent", this->captionExistent },
+                            });
                         }
                     }
                     else if (type == "html5Data")
@@ -1459,12 +1613,18 @@ void CDataBroadcastingWV2::InitWebView2()
                         auto&& usedKeyList = a["usedKeyList"];
                         if (usedKeyList.is_object())
                         {
+                            // is_boolean()は型の有無であって値ではない。
+                            // falseが明示されたキーを「使用中」にしない。
+                            auto boolValue = [&usedKeyList](const char* key) {
+                                return usedKeyList.contains(key) && usedKeyList[key].is_boolean()
+                                    && usedKeyList[key].get<bool>();
+                            };
                             UsedKey usedKey{};
-                            usedKey.basic = usedKeyList["basic"].is_boolean();
-                            usedKey.dataButton = usedKeyList["data-button"].is_boolean();
-                            usedKey.numericTuning = usedKeyList["numeric-tuning"].is_boolean();
-                            usedKey.special1 = usedKeyList["special-1"].is_boolean();
-                            usedKey.special2 = usedKeyList["special-2"].is_boolean();
+                            usedKey.basic = boolValue("basic");
+                            usedKey.dataButton = boolValue("data-button");
+                            usedKey.numericTuning = boolValue("numeric-tuning");
+                            usedKey.special1 = boolValue("special-1");
+                            usedKey.special2 = boolValue("special-2");
                             this->usedKey = usedKey;
                         }
                     }
@@ -1791,6 +1951,9 @@ void CDataBroadcastingWV2::ResizeVideoWindow()
 
 void CDataBroadcastingWV2::Disable(bool finalize)
 {
+    // 生成中・遷移中のHTML5コールバックを世代トークンで無効化する。
+    this->BumpHtml5Generation();
+    this->html5StopRequested = true;
     this->StopCompanion();
     this->cardIdPolling = false;
     // カードID読み取りスレッドを終了させる (hMessageWnd破棄より前)
@@ -1840,6 +2003,22 @@ void CDataBroadcastingWV2::Disable(bool finalize)
     }
     this->webViewEnvironment.reset();
     this->webViewLoaded = false;
+    if (this->pendingWebView2ProfileDelete)
+    {
+        // 「すべて削除」で予約されたWebView2プロファイル削除。
+        // コントローラ・環境を閉じた後でなければ削除できない。
+        this->pendingWebView2ProfileDelete = false;
+        std::error_code ec;
+        auto removed = std::filesystem::remove_all(this->webView2DataDirectory, ec);
+        if (ec)
+        {
+            this->m_pApp->AddLog((L"WebView2プロファイルを削除できませんでした: " + this->webView2DataDirectory).c_str(), TVTest::LOG_TYPE_WARNING);
+        }
+        else
+        {
+            this->m_pApp->AddLog((L"WebView2プロファイルを削除しました (" + std::to_wstring(removed) + L" 件)。").c_str(), TVTest::LOG_TYPE_INFORMATION);
+        }
+    }
 
     this->packetQueue.clear();
 
@@ -1912,10 +2091,22 @@ bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
         {
             this->OnVolumeChange(this->m_pApp->GetVolume(), this->m_pApp->GetMute());
         }
+        this->html5StopRequested = false;
+        this->captionExistent = false;
+        if (this->GetIniItem(L"Html5EventMask", 0xffff) != this->GetHtml5EventMask())
+        {
+            this->m_pApp->AddLog(L"Html5EventMaskが範囲外のため、16bitに丸めて使います。", TVTest::LOG_TYPE_WARNING);
+        }
         InitWebView2();
         // カードIDの読み取りを先に(別スレッドで)開始しておく
         this->StartReadCardIdAsync();
         this->LoadReservations();
+        // DIAL用UDNは固定文字列にせず、永続化した一意な値を用意する
+        // (inl側のdescription.xml/USNがこれを参照する前提)。
+        if (this->GetIniItem(L"CompanionPort", 0) > 0)
+        {
+            this->GetOrCreateCompanionUdn();
+        }
         this->StartCompanion();
         SetTimer(this->hMessageWnd, IDT_RESIZE, 1000, nullptr);
         this->EnablePanelButtons(true);
@@ -1967,9 +2158,17 @@ std::string CDataBroadcastingWV2::ReadBCASCardID()
             static const SCARD_IO_REQUEST ioRequestT0 = { SCARD_PROTOCOL_T0, sizeof(SCARD_IO_REQUEST) };
             static const SCARD_IO_REQUEST ioRequestT1 = { SCARD_PROTOCOL_T1, sizeof(SCARD_IO_REQUEST) };
             LPCSCARD_IO_REQUEST pci = (protocol == SCARD_PROTOCOL_T0) ? &ioRequestT0 : &ioRequestT1;
-            if (SCardTransmit(card, pci, command, sizeof(command), nullptr, recv, &recvLen) == SCARD_S_SUCCESS
-                && recvLen >= 14 && recv[6] == 0x00 && recv[7] == 0x05)
+            bool transmitted = SCardTransmit(card, pci, command, sizeof(command), nullptr, recv, &recvLen) == SCARD_S_SUCCESS;
+            if (transmitted && recvLen >= 8)
             {
+                // CA_system_idはhasCapability("CASystem")等の判定材料として保持する
+                // (識別子のみ。鍵・復号には触れない)。
+                this->caSystemId = (recv[6] << 8) | recv[7];
+            }
+            if (transmitted && recvLen >= 14)
+            {
+                // 種別はCA_system_idそのもの。5以外に応答するカードも拾う
+                // (識別子のみで鍵・復号には触れない)
                 char buf[16];
                 sprintf_s(buf, "%02x%02x%02x%02x%02x%02x", recv[8], recv[9], recv[10], recv[11], recv[12], recv[13]);
                 result = buf;
@@ -1996,21 +2195,28 @@ void CDataBroadcastingWV2::StartReadCardIdAsync()
     {
         return;
     }
-    // iniでカードIDを上書きできる (カードリーダーが無い環境向け)
+    // iniのCardIDはフォールバック。実カードが読めたらそちらを優先する
     auto iniCardId = wstrToUTF8String(this->GetIniItem(L"CardID", L"").c_str());
     if (!iniCardId.empty())
     {
         std::lock_guard<std::mutex> lock(this->cardIdMutex);
-        this->cardId = iniCardId;
-        return;
+        if (this->cardId.empty())
+        {
+            this->cardId = iniCardId;
+        }
     }
     this->cardIdPolling = true;
-    this->cardIdThread = std::thread([this]() {
+    this->cardIdThread = std::thread([this, iniCardId]() {
         std::string previous;
         bool first = true;
         while (this->cardIdPolling)
         {
             auto id = this->ReadBCASCardID();
+            if (id.empty())
+            {
+                // 実カードが無い間はiniフォールバックを保持する
+                id = iniCardId;
+            }
             if (first || id != previous)
             {
                 {
@@ -2024,7 +2230,7 @@ void CDataBroadcastingWV2::StartReadCardIdAsync()
                 previous = id;
                 first = false;
             }
-            for (int i = 0; i < 300 && this->cardIdPolling; i++)
+            for (int i = 0; i < 20 && this->cardIdPolling; i++)
             {
                 Sleep(100);
             }
@@ -2050,7 +2256,7 @@ void CDataBroadcastingWV2::PostIRDID()
     }
     this->PostToHtml5({
         { "type", "deviceIdentifier" },
-        { "identifierType", 5 },
+        { "identifierType", this->caSystemId.load() >= 0 ? this->caSystemId.load() : 5 },
         { "value", id.empty() ? nlohmann::json(nullptr) : nlohmann::json(id) },
         { "connected", !id.empty() },
     });
@@ -2076,11 +2282,13 @@ void CDataBroadcastingWV2::Tune()
             baseUrl += std::to_wstring(this->currentChannel.NetworkID);
             // FontAssignmentMode: split (既定、書体を使い分ける) / shared (1書体共通)
             // フォントはBMLブラウザ生成時に決まるため、起動URLで渡す
-            baseUrl += _wcsicmp(this->GetIniItem(L"FontAssignmentMode", L"split").c_str(), L"shared") == 0
+            baseUrl += BroadcastSettings::IsSharedFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split"))
                 ? L"&fontAssignment=shared"
                 : L"&fontAssignment=split";
             if (_wcsicmp(source.get(), baseUrl.c_str()))
             {
+                // 選局し直した場合は手動終了の抑止を持ち越さない。
+                this->ClearHtml5AutoStartSuppression();
                 if (this->html5Active)
                 {
                     this->StopHtml5(false);
@@ -2149,15 +2357,25 @@ bool CDataBroadcastingWV2::OnFullscreenChange(bool fFullscreen)
 
 void CDataBroadcastingWV2::UpdateCaptionState(bool showIndicator)
 {
-    if (!this->webView)
+    nlohmann::json msg{
+        { "type", "caption" },
+        { "enable", this->caption },
+        { "showIndicator", showIndicator },
+        // 追加フィールド (後方互換)。字幕が存在するかどうか。
+        { "existent", this->captionExistent },
+        // HTML5表示中かどうか。BML字幕を重ねてよいかの判定材料。
+        { "html5Active", this->html5Active },
+    };
+    if (this->webView)
     {
-        return;
+        std::stringstream ss;
+        ss << msg;
+        auto wjson = utf8StrToWString(ss.str().c_str());
+        this->webView->PostWebMessageAsJson(wjson.c_str());
     }
-    nlohmann::json msg{ { "type", "caption" }, { "enable", this->caption }, { "showIndicator", showIndicator } };
-    std::stringstream ss;
-    ss << msg;
-    auto wjson = utf8StrToWString(ss.str().c_str());
-    this->webView->PostWebMessageAsJson(wjson.c_str());
+    // HTML5表示中も字幕ON/OFFをHTML5側へ伝える (従来はBML側のみで、
+    // HTML5表示中は字幕切替が届かなかった)。
+    this->PostToHtml5(msg);
 }
 
 void CDataBroadcastingWV2::UpdateVolume()
@@ -2227,6 +2445,7 @@ enum class UsedKeyType
     DataButton,
     NumericTuning,
     Special1,
+    Special2,
 };
 
 struct CommandInfo
@@ -2364,6 +2583,80 @@ bool CDataBroadcastingWV2::OnCommand(int ID)
         }
         return false;
     }
+    if (ID == IDC_STOP_HTML5)
+    {
+        // 手動終了。同一アプリのAUTOSTART即再起動を抑止する。
+        this->MarkHtml5ManuallyStopped();
+        if (this->html5Active)
+        {
+            this->StopHtml5(true);
+        }
+        else if (this->html5Creating)
+        {
+            this->html5StopRequested = true;
+            this->BumpHtml5Generation();
+        }
+        return true;
+    }
+    {
+        // VCRキー: 従来はコマンド自体が無く、HTML5側へ送れなかった。
+        const char* vcrName = nullptr;
+        switch (ID)
+        {
+        case IDC_KEY_VCR_PLAY: vcrName = "VK_PLAY"; break;
+        case IDC_KEY_VCR_PAUSE: vcrName = "VK_PAUSE"; break;
+        case IDC_KEY_VCR_PLAY_PAUSE: vcrName = "VK_PLAY_PAUSE"; break;
+        case IDC_KEY_VCR_STOP: vcrName = "VK_STOP"; break;
+        case IDC_KEY_VCR_FAST_FWD: vcrName = "VK_FAST_FWD"; break;
+        case IDC_KEY_VCR_REWIND: vcrName = "VK_REWIND"; break;
+        case IDC_KEY_VCR_TRACK_NEXT: vcrName = "VK_TRACK_NEXT"; break;
+        case IDC_KEY_VCR_TRACK_PREV: vcrName = "VK_TRACK_PREV"; break;
+        }
+        if (vcrName)
+        {
+            if (this->html5Active && this->html5KeySet.vcr && !this->IsHtml5KeyRefused(vcrName))
+            {
+                this->PostToHtml5({ { "type", "key" }, { "name", vcrName }, { "action", "press" } });
+            }
+            return true;
+        }
+    }
+    if (this->html5Active)
+    {
+        // Html5RefusedKeysに挙がったキーは送らない (握り潰さず、ここで止める)。
+        // dボタンだけは終了手段として例外にする。
+        const char* vkName = nullptr;
+        switch (ID)
+        {
+        case IDC_KEY_UP: vkName = "VK_UP"; break;
+        case IDC_KEY_DOWN: vkName = "VK_DOWN"; break;
+        case IDC_KEY_LEFT: vkName = "VK_LEFT"; break;
+        case IDC_KEY_RIGHT: vkName = "VK_RIGHT"; break;
+        case IDC_KEY_ENTER: vkName = "VK_ENTER"; break;
+        case IDC_KEY_BACK: vkName = "VK_BACK"; break;
+        case IDC_KEY_RED: vkName = "VK_RED"; break;
+        case IDC_KEY_GREEN: vkName = "VK_GREEN"; break;
+        case IDC_KEY_YELLOW: vkName = "VK_YELLOW"; break;
+        case IDC_KEY_BLUE: vkName = "VK_BLUE"; break;
+        case IDC_KEY_0: vkName = "VK_0"; break;
+        case IDC_KEY_1: vkName = "VK_1"; break;
+        case IDC_KEY_2: vkName = "VK_2"; break;
+        case IDC_KEY_3: vkName = "VK_3"; break;
+        case IDC_KEY_4: vkName = "VK_4"; break;
+        case IDC_KEY_5: vkName = "VK_5"; break;
+        case IDC_KEY_6: vkName = "VK_6"; break;
+        case IDC_KEY_7: vkName = "VK_7"; break;
+        case IDC_KEY_8: vkName = "VK_8"; break;
+        case IDC_KEY_9: vkName = "VK_9"; break;
+        case IDC_KEY_10: vkName = "VK_10"; break;
+        case IDC_KEY_11: vkName = "VK_11"; break;
+        case IDC_KEY_12: vkName = "VK_12"; break;
+        }
+        if (vkName && this->IsHtml5KeyRefused(vkName))
+        {
+            return true;
+        }
+    }
     if (this->html5Active && this->OnHtml5Command(ID))
     {
         return true;
@@ -2417,6 +2710,12 @@ bool CDataBroadcastingWV2::OnCommand(int ID)
                 break;
             case UsedKeyType::Special1:
                 post = this->usedKey.special1;
+                break;
+            case UsedKeyType::Special2:
+                post = this->usedKey.special2;
+                break;
+            case UsedKeyType::Unused:
+                post = false;
                 break;
             }
             if (post)
@@ -2736,7 +3035,8 @@ INT_PTR CALLBACK CDataBroadcastingWV2::SettingsDlgProc(HWND hDlg, UINT uMsg, WPA
                 Info.hinst = g_hinstDLL;
                 Info.pszTemplate = MAKEINTRESOURCE(IDD_SETTING_NVRAM);
                 Info.pMessageFunc = NVRAMSettingsDialog::DlgProc;
-                std::unique_ptr< NVRAMSettingsDialog> dialog(new NVRAMSettingsDialog(pThis->webView));
+                std::unique_ptr< NVRAMSettingsDialog> dialog(new NVRAMSettingsDialog(pThis->webView,
+                    [pThis](std::wstring& report) { return pThis->DeleteAllSavedData(report); }));
                 Info.pClientData = dialog.get();
                 Info.hwndOwner = hDlg;
 
@@ -3014,6 +3314,894 @@ void CDataBroadcastingWV2::UpdateDigitButton()
         SetDlgItemTextW(this->hPanelWnd, IDC_KEY_10, L"10");
         SetDlgItemTextW(this->hPanelWnd, IDC_KEY_12, L"12");
     }
+}
+
+// ---------------------------------------------------------------
+// 監査指摘対応ヘルパー (Html5Engine.inlより前に置き、inl側からも呼べるようにする)
+// ---------------------------------------------------------------
+
+static std::string JsonStringField(const nlohmann::json& json, const char* key)
+{
+    if (json.is_object() && json.contains(key) && json[key].is_string())
+    {
+        return json[key].get<std::string>();
+    }
+    return {};
+}
+
+static long long JsonIntField(const nlohmann::json& json, const char* key, long long fallback = 0)
+{
+    if (json.is_object() && json.contains(key) && json[key].is_number_integer())
+    {
+        return json[key].get<long long>();
+    }
+    return fallback;
+}
+
+uint64_t CDataBroadcastingWV2::BumpHtml5Generation()
+{
+    return ++this->html5Generation;
+}
+
+bool CDataBroadcastingWV2::IsCurrentHtml5Generation(uint64_t generation) const
+{
+    return generation == this->html5Generation && !this->html5StopRequested;
+}
+
+std::string CDataBroadcastingWV2::Html5LaunchKey(const nlohmann::json& launch)
+{
+    auto profile = JsonStringField(launch, "profile");
+    if (profile.empty())
+    {
+        profile = "hybridcast";
+    }
+    return profile + "|" + std::to_string(JsonIntField(launch, "organizationId"))
+        + "|" + std::to_string(JsonIntField(launch, "applicationId"))
+        + "|" + JsonStringField(launch, "url");
+}
+
+void CDataBroadcastingWV2::MarkHtml5ManuallyStopped()
+{
+    if (this->html5Launch.is_object() && !JsonStringField(this->html5Launch, "url").empty())
+    {
+        this->html5ManualStopKey = Html5LaunchKey(this->html5Launch);
+    }
+    this->html5StopRequested = true;
+    this->BumpHtml5Generation();
+}
+
+bool CDataBroadcastingWV2::IsHtml5AutoStartSuppressed(const nlohmann::json& launch) const
+{
+    // URLが変わった場合は別アプリとして扱い、抑止しない (URL変更での切替)。
+    return !this->html5ManualStopKey.empty()
+        && this->html5ManualStopKey == Html5LaunchKey(launch);
+}
+
+void CDataBroadcastingWV2::ClearHtml5AutoStartSuppression()
+{
+    this->html5ManualStopKey.clear();
+    this->html5StopRequested = false;
+}
+
+bool CDataBroadcastingWV2::IsHtml5KeyRefused(const std::string& name)
+{
+    std::wstringstream ss(this->GetIniItem(L"Html5RefusedKeys", L""));
+    std::wstring item;
+    while (std::getline(ss, item, L','))
+    {
+        auto first = item.find_first_not_of(L" \t\r\n");
+        if (first == std::wstring::npos)
+        {
+            continue;
+        }
+        auto last = item.find_last_not_of(L" \t\r\n");
+        if (wstrToUTF8String(item.substr(first, last - first + 1).c_str()) == name)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+int CDataBroadcastingWV2::GetHtml5EventMask()
+{
+    // iniの負数・範囲外をそのままJSONへ流さない。
+    return this->GetIniItem(L"Html5EventMask", 0xffff) & 0xffff;
+}
+
+int CDataBroadcastingWV2::GetCASystemId() const
+{
+    return this->caSystemId.load();
+}
+
+bool CDataBroadcastingWV2::ValidateHtml5KeyCodeOverride(const std::string& name, int value) const
+{
+    // Html5KeyCodes / Html5KeySetValues の上書き検証用。
+    // 未知の名前・範囲外の値は受け付けない (inl側のParseNameValueListで使う前提)。
+    if (value <= 0 || value > 0xffff || name.size() < 3 || name.size() > 32)
+    {
+        return false;
+    }
+    static const char* known[] = {
+        "VK_LEFT", "VK_UP", "VK_RIGHT", "VK_DOWN", "VK_ENTER", "VK_BACK",
+        "VK_RED", "VK_GREEN", "VK_YELLOW", "VK_BLUE",
+        "VK_0", "VK_1", "VK_2", "VK_3", "VK_4", "VK_5", "VK_6", "VK_7", "VK_8", "VK_9",
+        "VK_10", "VK_11", "VK_12", "VK_DBUTTON",
+        "VK_PLAY", "VK_PAUSE", "VK_PLAY_PAUSE", "VK_STOP",
+        "VK_FAST_FWD", "VK_REWIND", "VK_TRACK_NEXT", "VK_TRACK_PREV",
+        "VK_VCR_OTHER", "VK_PAGE_UP", "VK_PAGE_DOWN", "VK_TAB",
+        "RED", "GREEN", "YELLOW", "BLUE", "NAVIGATION", "VCR", "NUMERIC", "DBUTTON",
+    };
+    for (auto candidate : known)
+    {
+        if (name == candidate)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CDataBroadcastingWV2::WriteTextFileAtomically(const std::filesystem::path& path, const std::string& content, std::wstring* error)
+{
+    auto tempPath = path;
+    tempPath += L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+    {
+        std::ofstream ofs(tempPath, std::ios::binary | std::ios::trunc);
+        if (!ofs)
+        {
+            if (error) *error = L"一時ファイルを開けません: " + tempPath.wstring();
+            return false;
+        }
+        ofs.write(content.data(), (std::streamsize)content.size());
+        ofs.flush();
+        if (!ofs)
+        {
+            if (error) *error = L"一時ファイルへの書き込みに失敗しました: " + tempPath.wstring();
+            ofs.close();
+            std::error_code ec;
+            std::filesystem::remove(tempPath, ec);
+            return false;
+        }
+    }
+    if (!MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        if (error) *error = L"ファイルの置換に失敗しました: " + path.wstring();
+        std::error_code ec;
+        std::filesystem::remove(tempPath, ec);
+        return false;
+    }
+    return true;
+}
+
+bool CDataBroadcastingWV2::BackupCorruptFile(const std::filesystem::path& path, std::wstring* backupPath)
+{
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    wchar_t stamp[32] = {};
+    swprintf_s(stamp, L".corrupt.%04d%02d%02d%02d%02d%02d",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    for (int i = 0; i < 100; i++)
+    {
+        auto candidate = path;
+        candidate += stamp;
+        if (i > 0)
+        {
+            candidate += L"." + std::to_wstring(i);
+        }
+        std::error_code ec;
+        if (std::filesystem::exists(candidate, ec))
+        {
+            continue;
+        }
+        if (MoveFileExW(path.c_str(), candidate.c_str(), MOVEFILE_WRITE_THROUGH))
+        {
+            if (backupPath) *backupPath = candidate.wstring();
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool CDataBroadcastingWV2::ReadJsonFileWithCorruptBackup(const std::filesystem::path& path, nlohmann::json& out, bool& existed)
+{
+    existed = false;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs)
+    {
+        return false;
+    }
+    existed = true;
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    out = nlohmann::json::parse(content, nullptr, false);
+    if (out.is_discarded())
+    {
+        // 破損時に黙って消失させない: 退避して警告を残す。
+        ifs.close();
+        std::wstring backup;
+        if (this->BackupCorruptFile(path, &backup))
+        {
+            this->m_pApp->AddLog((L"保存ファイルが破損していたため退避しました: " + backup).c_str(), TVTest::LOG_TYPE_WARNING);
+        }
+        else
+        {
+            this->m_pApp->AddLog((L"保存ファイルが破損していますが退避できませんでした: " + path.wstring()).c_str(), TVTest::LOG_TYPE_WARNING);
+        }
+        return false;
+    }
+    return true;
+}
+
+CDataBroadcastingWV2::Html5StorageArea CDataBroadcastingWV2::ClassifyHtml5StorageKey(
+    const std::string& key, const std::string& explicitArea) const
+{
+    // 証明書領域は明示指定でのみ決まる。キー名に"cert"を含むだけでは入れない。
+    if (explicitArea == "cert") return Html5StorageArea::Cert;
+    if (explicitArea == "local") return Html5StorageArea::Local;
+    if (explicitArea == "volatile") return Html5StorageArea::Volatile;
+    if (explicitArea == "common") return Html5StorageArea::Common;
+    auto isGreg = [](const std::string& k) {
+        for (const char* prefix : { "greg", "ureg" })
+        {
+            auto len = strlen(prefix);
+            if (k.size() > len && k.compare(0, len, prefix) == 0
+                && std::all_of(k.begin() + (std::ptrdiff_t)len, k.end(),
+                    [](unsigned char c) { return std::isdigit(c); }))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (isGreg(key))
+    {
+        return Html5StorageArea::Volatile;
+    }
+    // 事業者専用領域はキー構造 (接頭辞) で決まる既存仕様を維持する。
+    if (key.starts_with("_wlocal") || key.starts_with("_local")
+        || key.find(":_wlocal") != std::string::npos || key.find(":_local") != std::string::npos)
+    {
+        return Html5StorageArea::Local;
+    }
+    return Html5StorageArea::Common;
+}
+
+void CDataBroadcastingWV2::SetHtml5StorageEntry(const std::string& key, const std::string& value, Html5StorageArea area)
+{
+    if (area == Html5StorageArea::Volatile)
+    {
+        // Gregの正本はここだけ。不揮発ストレージ側には残さない。
+        this->html5Greg[key] = value;
+        this->html5Storage.erase(key);
+        this->html5StorageAreas.erase(key);
+        return;
+    }
+    this->html5Storage[key] = value;
+    this->html5StorageAreas[key] = area;
+}
+
+bool CDataBroadcastingWV2::RemoveHtml5StorageEntry(const std::string& key)
+{
+    bool removed = this->html5Greg.erase(key) > 0;
+    removed = (this->html5Storage.erase(key) > 0) || removed;
+    this->html5StorageAreas.erase(key);
+    return removed;
+}
+
+std::optional<std::string> CDataBroadcastingWV2::GetHtml5StorageEntry(const std::string& key) const
+{
+    auto greg = this->html5Greg.find(key);
+    if (greg != this->html5Greg.end())
+    {
+        return greg->second;
+    }
+    auto it = this->html5Storage.find(key);
+    if (it != this->html5Storage.end())
+    {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+bool CDataBroadcastingWV2::DeleteAllSavedData(std::wstring& report)
+{
+    report.clear();
+    auto addLine = [&report](const std::wstring& line) {
+        if (!report.empty()) report += L"\n";
+        report += line;
+    };
+    bool ok = true;
+    // HTML5ストレージ (共通・事業者専用・証明書) とGreg
+    this->html5Storage.clear();
+    this->html5StorageAreas.clear();
+    this->html5Greg.clear();
+    this->html5StorageLoaded = true;
+    for (const wchar_t* name : { L"aribhtml5_storage.json", L"aribhtml5_storage_local.json", L"aribhtml5_storage_cert.json" })
+    {
+        std::error_code ec;
+        auto path = std::filesystem::path(this->baseDirectory) / name;
+        if (std::filesystem::exists(path, ec) && !std::filesystem::remove(path, ec))
+        {
+            ok = false;
+            addLine(L"削除できませんでした: " + path.wstring());
+        }
+    }
+    addLine(L"HTML5ストレージ (共通・事業者専用・証明書領域) とGregを削除しました。");
+    // 予約
+    {
+        std::lock_guard<std::mutex> lock(this->reservationsMutex);
+        this->reservations = nlohmann::json::array();
+        this->reservationsLoaded = true;
+    }
+    {
+        std::error_code ec;
+        auto path = std::filesystem::path(this->baseDirectory) / L"reservations.json";
+        if (std::filesystem::exists(path, ec) && !std::filesystem::remove(path, ec))
+        {
+            ok = false;
+            addLine(L"削除できませんでした: " + path.wstring());
+        }
+    }
+    addLine(L"視聴・録画予約を削除しました。");
+    // DIAL用UDN (次回起動時に再生成される)
+    this->companionUdn.clear();
+    {
+        std::error_code ec;
+        auto path = std::filesystem::path(this->baseDirectory) / L"companion_udn.txt";
+        if (std::filesystem::exists(path, ec) && !std::filesystem::remove(path, ec))
+        {
+            ok = false;
+            addLine(L"削除できませんでした: " + path.wstring());
+        }
+    }
+    addLine(L"外部端末連携の識別子 (UDN) を削除しました。次回有効化時に再生成されます。");
+    // WebView2プロファイル: 使用中は削除できないため明示して予約する。
+    if (this->webViewEnvironment || this->webViewController || this->html5Controller)
+    {
+        this->pendingWebView2ProfileDelete = true;
+        addLine(L"WebView2プロファイルは使用中のため、プラグインを無効化した時点で削除します。");
+    }
+    else
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(this->webView2DataDirectory, ec);
+        if (ec)
+        {
+            ok = false;
+            addLine(L"WebView2プロファイルを削除できませんでした: " + this->webView2DataDirectory);
+        }
+        else
+        {
+            addLine(L"WebView2プロファイルを削除しました。");
+        }
+    }
+    addLine(L"BML保存領域は削除メッセージで別途削除します。");
+    this->m_pApp->AddLog(L"保存領域のすべて削除を実行しました。", TVTest::LOG_TYPE_INFORMATION);
+    return ok;
+}
+
+bool CDataBroadcastingWV2::TryQueueCompanionMessage(const nlohmann::json& message)
+{
+    {
+        std::lock_guard<std::mutex> lock(this->companionQueueMutex);
+        if (this->companionQueue.size() >= 64)
+        {
+            // 溢れたら正直に失敗を返す (ok:trueを返さないための材料)。
+            return false;
+        }
+        this->companionQueue.push_back(message);
+    }
+    if (this->hMessageWnd)
+    {
+        PostMessageW(this->hMessageWnd, WM_APP_COMPANION, 0, 0);
+    }
+    return true;
+}
+
+std::string CDataBroadcastingWV2::GetOrCreateCompanionUdn()
+{
+    if (!this->companionUdn.empty())
+    {
+        return this->companionUdn;
+    }
+    auto path = std::filesystem::path(this->baseDirectory) / L"companion_udn.txt";
+    {
+        std::ifstream ifs(path, std::ios::binary);
+        if (ifs)
+        {
+            std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            auto first = content.find_first_not_of(" \t\r\n");
+            auto last = content.find_last_not_of(" \t\r\n");
+            if (first != std::string::npos)
+            {
+                content = content.substr(first, last - first + 1);
+            }
+            // "uuid:" + 36文字のGUID形式だけを受け付ける。
+            bool valid = content.size() == 41 && content.compare(0, 5, "uuid:") == 0
+                && std::all_of(content.begin() + 5, content.end(), [](unsigned char c) {
+                    return std::isxdigit(c) || c == '-';
+                });
+            if (valid)
+            {
+                this->companionUdn = content;
+                return this->companionUdn;
+            }
+        }
+    }
+    GUID guid = {};
+    if (FAILED(CoCreateGuid(&guid)))
+    {
+        // 生成できない場合は起動ごとに変わる値で代替し、固定文字列にはしない。
+        guid.Data1 = (DWORD)GetTickCount64() ^ GetCurrentProcessId();
+        guid.Data2 = (WORD)(GetTickCount64() >> 16);
+        guid.Data3 = (WORD)GetCurrentProcessId();
+        for (int i = 0; i < 8; i++)
+        {
+            guid.Data4[i] = (BYTE)(GetTickCount64() >> (i * 4));
+        }
+    }
+    wchar_t guidText[64] = {};
+    if (StringFromGUID2(guid, guidText, _countof(guidText)) <= 0)
+    {
+        this->companionUdn = "uuid:00000000-0000-4000-8000-" + std::to_string(GetCurrentProcessId());
+        return this->companionUdn;
+    }
+    std::wstring text(guidText);
+    if (text.size() >= 2 && text.front() == L'{' && text.back() == L'}')
+    {
+        text = text.substr(1, text.size() - 2);
+    }
+    auto utf8 = wstrToUTF8String(text.c_str());
+    std::transform(utf8.begin(), utf8.end(), utf8.begin(),
+        [](unsigned char c) { return (char)std::tolower(c); });
+    this->companionUdn = "uuid:" + utf8;
+    std::wstring error;
+    if (!this->WriteTextFileAtomically(path, this->companionUdn + "\n", &error))
+    {
+        this->m_pApp->AddLog((L"UDNを永続化できませんでした (起動ごとに変わります): " + error).c_str(), TVTest::LOG_TYPE_WARNING);
+    }
+    return this->companionUdn;
+}
+
+bool CDataBroadcastingWV2::IsCompanionLoopbackAddress(const std::string& address)
+{
+    if (address == "::1" || address == "localhost")
+    {
+        return true;
+    }
+    in_addr addr = {};
+    if (InetPtonA(AF_INET, address.c_str(), &addr) == 1)
+    {
+        return (ntohl(addr.s_addr) >> 24) == 127;
+    }
+    return false;
+}
+
+std::string CDataBroadcastingWV2::ResolveCompanionAdvertiseAddress(
+    const std::string& bindAddress, const std::string& configured) const
+{
+    // 明示設定が実アドレスならそれを使う。
+    if (!configured.empty() && configured != "127.0.0.1" && configured != "0.0.0.0" && configured != "::1")
+    {
+        return configured;
+    }
+    // 特定アドレスで待ち受けているならそれが実アドレス。
+    if (!bindAddress.empty() && bindAddress != "0.0.0.0" && !IsCompanionLoopbackAddress(bindAddress))
+    {
+        return bindAddress;
+    }
+    // 既定 (127.0.0.1) のまま広告しないよう、実インターフェースのIPv4を探す。
+    WSADATA wsa = {};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0)
+    {
+        char hostName[256] = {};
+        std::string result;
+        if (gethostname(hostName, sizeof(hostName)) == 0)
+        {
+            addrinfo hints = {};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            addrinfo* infos = nullptr;
+            if (getaddrinfo(hostName, nullptr, &hints, &infos) == 0)
+            {
+                for (auto info = infos; info; info = info->ai_next)
+                {
+                    char text[64] = {};
+                    auto* sin = (sockaddr_in*)info->ai_addr;
+                    if (InetNtopA(AF_INET, &sin->sin_addr, text, sizeof(text)))
+                    {
+                        std::string candidate(text);
+                        if (!IsCompanionLoopbackAddress(candidate)
+                            && candidate.compare(0, 8, "169.254.") != 0)
+                        {
+                            result = candidate;
+                            break;
+                        }
+                    }
+                }
+                freeaddrinfo(infos);
+            }
+        }
+        WSACleanup();
+        if (!result.empty())
+        {
+            return result;
+        }
+    }
+    return configured.empty() ? std::string("127.0.0.1") : configured;
+}
+
+bool CDataBroadcastingWV2::ValidateCompanionMessage(const nlohmann::json& message, std::string& error) const
+{
+    error.clear();
+    if (!message.is_object())
+    {
+        error = "message must be an object";
+        return false;
+    }
+    auto type = JsonStringField(message, "type");
+    if (type.empty() || type.size() > 32)
+    {
+        error = "type must be a non-empty string";
+        return false;
+    }
+    auto checkInt = [&message, &error](const char* key, bool required, long long minValue, long long maxValue) {
+        if (!message.contains(key))
+        {
+            if (required) error = std::string(key) + " is required";
+            return !required;
+        }
+        if (!message[key].is_number_integer())
+        {
+            error = std::string(key) + " must be an integer";
+            return false;
+        }
+        auto value = message[key].get<long long>();
+        if (value < minValue || value > maxValue)
+        {
+            error = std::string(key) + " is out of range";
+            return false;
+        }
+        return true;
+    };
+    if (type == "launch")
+    {
+        auto url = JsonStringField(message, "url");
+        if (!(url.starts_with("http://") || url.starts_with("https://")) || url.size() > 2048)
+        {
+            error = "url must be an http(s) string";
+            return false;
+        }
+        return checkInt("organizationId", false, 0, 0xffffffffLL)
+            && checkInt("applicationId", false, 0, 0xffff);
+    }
+    if (type == "tune")
+    {
+        return checkInt("originalNetworkId", true, 0, 0xffff)
+            && checkInt("transportStreamId", true, 0, 0xffff)
+            && checkInt("serviceId", true, 0, 0xffff);
+    }
+    if (type == "key")
+    {
+        auto name = JsonStringField(message, "name");
+        bool valid = !name.empty() && name.size() <= 32
+            && std::all_of(name.begin(), name.end(), [](unsigned char c) {
+                return std::isalnum(c) || c == '_';
+            });
+        if (!valid)
+        {
+            error = "name must be an alphanumeric key name";
+            return false;
+        }
+        return true;
+    }
+    // 未知のtypeはHTML5側へ渡す既存仕様を維持するが、dataの型だけは確認する。
+    if (message.contains("data") && !message["data"].is_object() && !message["data"].is_array()
+        && !message["data"].is_string() && !message["data"].is_number() && !message["data"].is_boolean())
+    {
+        error = "data has an unsupported type";
+        return false;
+    }
+    return true;
+}
+
+int CDataBroadcastingWV2::GetDB4KPendingTimeoutMs()
+{
+    // 新規ini (後方互換の追加)。未受信ファイルの待ち時間を短縮できる。
+    // 既定は従来15秒から5秒へ短縮する想定 (inl側で使う前提、要README記載)。
+    auto value = this->GetIniItem(L"Db4kPendingTimeoutMs", 5000);
+    if (value < 0) value = 0;
+    if (value > 15000) value = 15000;
+    return value;
+}
+
+bool CDataBroadcastingWV2::CheckDB4KModuleAbi(HMODULE module, std::string& report)
+{
+    report.clear();
+    this->db4kAbiChecked = true;
+    if (!module)
+    {
+        report = "module not loaded";
+        this->db4kAbiReport = report;
+        return false;
+    }
+    // 相手にバージョン欄が無いため、エクスポート集合のシグネチャで確認する。
+    // バージョン取得用らしいエクスポートがあっても、署名が不明な関数は呼ばない。
+    struct ExportCheck { const char* name; bool required; };
+    static const ExportCheck exports[] = {
+        { "DB4K_GetApplicationInfo", true },
+        { "DB4K_GetFileByPath", true },
+        { "DB4K_SetCallback", false },
+        { "DB4K_GetFileContentType", false },
+        { "DB4K_ListFiles", false },
+    };
+    bool ok = true;
+    for (auto&& entry : exports)
+    {
+        bool present = GetProcAddress(module, entry.name) != nullptr;
+        if (!report.empty()) report += ",";
+        report += entry.name;
+        report += present ? "=present" : "=missing";
+        if (entry.required && !present)
+        {
+            ok = false;
+        }
+    }
+    for (const char* name : { "DB4K_GetAbiVersion", "DB4K_GetVersion", "DB4K_GetApiVersion" })
+    {
+        if (GetProcAddress(module, name))
+        {
+            report += ",";
+            report += name;
+            report += "=present(not called: signature unknown)";
+        }
+    }
+    wchar_t modulePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(module, modulePath, _countof(modulePath)))
+    {
+        report += ",module=" + wstrToUTF8String(modulePath);
+    }
+    this->db4kAbiReport = report;
+    if (!ok)
+    {
+        this->SetDB4KStatus("abi-mismatch: " + report);
+    }
+    return ok;
+}
+
+std::optional<std::string> CDataBroadcastingWV2::ChooseUniqueDB4KFile(
+    const std::string& fileList, const std::string& requestedPath) const
+{
+    // パスを1階層ずつ削って同名ファイルを拾う方式の厳格化:
+    // 完全一致か、セグメント境界での一意な接尾一致だけを受け付ける。
+    // ベース名だけの一致は同名取り違えになるため受け付けない。
+    auto normalize = [](std::string path) {
+        auto q = path.find_first_of("?#");
+        if (q != std::string::npos) path.resize(q);
+        std::replace(path.begin(), path.end(), '\\', '/');
+        while (!path.empty() && path.front() == '/') path.erase(0, 1);
+        return path;
+    };
+    auto requested = normalize(requestedPath);
+    if (requested.empty() || requested.find("..") != std::string::npos)
+    {
+        return std::nullopt;
+    }
+    std::vector<std::string> candidates;
+    std::string current;
+    auto flush = [&]() {
+        auto candidate = normalize(current);
+        current.clear();
+        if (!candidate.empty())
+        {
+            candidates.push_back(candidate);
+        }
+    };
+    for (char c : fileList)
+    {
+        if (c == '\n' || c == '\r' || c == ',' || c == ';')
+        {
+            flush();
+        }
+        else
+        {
+            current.push_back(c);
+        }
+    }
+    flush();
+    for (auto&& candidate : candidates)
+    {
+        if (candidate == requested)
+        {
+            return candidate;
+        }
+    }
+    std::optional<std::string> match;
+    for (auto&& candidate : candidates)
+    {
+        bool suffix = requested.size() > candidate.size()
+            && requested.compare(requested.size() - candidate.size(), candidate.size(), candidate) == 0
+            && requested[requested.size() - candidate.size() - 1] == '/';
+        if (suffix)
+        {
+            if (match.has_value() && match.value() != candidate)
+            {
+                return std::nullopt;
+            }
+            match = candidate;
+        }
+    }
+    return match;
+}
+
+void CDataBroadcastingWV2::SetDB4KStatus(const std::string& status)
+{
+    this->db4kLastStatus = status;
+}
+
+std::string CDataBroadcastingWV2::GetDB4KStatus() const
+{
+    return this->db4kLastStatus;
+}
+
+bool CDataBroadcastingWV2::IsSeriesReservation(const nlohmann::json& reservation)
+{
+    if (!reservation.is_object())
+    {
+        return false;
+    }
+    if (reservation.contains("series") && reservation["series"].is_boolean())
+    {
+        return reservation["series"].get<bool>();
+    }
+    if (reservation.contains("seriesId")
+        && (reservation["seriesId"].is_string() || reservation["seriesId"].is_number_integer()))
+    {
+        return true;
+    }
+    return reservation.contains("repeat") && !reservation["repeat"].is_null();
+}
+
+std::optional<long long> CDataBroadcastingWV2::ReservationTimeMillis(
+    const nlohmann::json& reservation, const char* key)
+{
+    // null・欠落・型違いは「未定」として扱い、0 (即時実行) と混同しない。
+    if (!reservation.is_object() || !reservation.contains(key)
+        || !reservation[key].is_number_integer())
+    {
+        return std::nullopt;
+    }
+    auto value = reservation[key].get<long long>();
+    if (value <= 0)
+    {
+        return std::nullopt;
+    }
+    return value;
+}
+
+bool CDataBroadcastingWV2::ValidateReservationForStorage(
+    const nlohmann::json& reservation, std::string& error) const
+{
+    error.clear();
+    if (!reservation.is_object())
+    {
+        error = "reservation must be an object";
+        return false;
+    }
+    auto kind = JsonStringField(reservation, "kind");
+    if (kind != "tune" && kind != "record")
+    {
+        error = "kind must be tune or record";
+        return false;
+    }
+    for (const char* key : { "originalNetworkId", "transportStreamId", "serviceId" })
+    {
+        if (!reservation.contains(key) || !reservation[key].is_number_integer())
+        {
+            error = std::string(key) + " must be an integer";
+            return false;
+        }
+        auto value = reservation[key].get<long long>();
+        if (value < 0 || value > 0xffff)
+        {
+            error = std::string(key) + " is out of range";
+            return false;
+        }
+    }
+    // 開始時刻nullはシリーズ予約・イベント指定ではあり得るため保存は許す。
+    // ただし実行側は未定として扱い、即時実行してはならない。
+    for (const char* key : { "startTimeUnixMillis", "expireTimeUnixMillis" })
+    {
+        if (reservation.contains(key) && !reservation[key].is_null()
+            && !reservation[key].is_number_integer())
+        {
+            error = std::string(key) + " must be an integer or null";
+            return false;
+        }
+    }
+    // 長さnullも保存は許すが、実行側は無期限録画にしてはならない
+    // (停止条件が決まるまで開始しないか、明示的な上限を付けること)。
+    if (reservation.contains("durationSeconds") && !reservation["durationSeconds"].is_null())
+    {
+        if (!reservation["durationSeconds"].is_number_integer()
+            || reservation["durationSeconds"].get<long long>() <= 0)
+        {
+            error = "durationSeconds must be a positive integer or null";
+            return false;
+        }
+    }
+    if (reservation.contains("series") && !reservation["series"].is_boolean())
+    {
+        error = "series must be a boolean";
+        return false;
+    }
+    if (reservation.contains("seriesId") && !reservation["seriesId"].is_null()
+        && !reservation["seriesId"].is_string() && !reservation["seriesId"].is_number_integer())
+    {
+        error = "seriesId must be a string, integer or null";
+        return false;
+    }
+    return true;
+}
+
+nlohmann::json CDataBroadcastingWV2::FindReservationConflicts(const nlohmann::json& list) const
+{
+    nlohmann::json conflicts = nlohmann::json::array();
+    if (!list.is_array())
+    {
+        return conflicts;
+    }
+    for (size_t i = 0; i < list.size(); i++)
+    {
+        for (size_t j = i + 1; j < list.size(); j++)
+        {
+            auto&& a = list[i];
+            auto&& b = list[j];
+            if (!a.is_object() || !b.is_object())
+            {
+                continue;
+            }
+            bool sameService = JsonIntField(a, "originalNetworkId", -1) == JsonIntField(b, "originalNetworkId", -2)
+                && JsonIntField(a, "transportStreamId", -1) == JsonIntField(b, "transportStreamId", -2)
+                && JsonIntField(a, "serviceId", -1) == JsonIntField(b, "serviceId", -2);
+            if (sameService)
+            {
+                continue;
+            }
+            auto startA = ReservationTimeMillis(a, "startTimeUnixMillis");
+            auto startB = ReservationTimeMillis(b, "startTimeUnixMillis");
+            if (!startA || !startB)
+            {
+                conflicts.push_back({
+                    { "a", i }, { "b", j }, { "reason", "unknown-start" },
+                });
+                continue;
+            }
+            auto durationA = JsonIntField(a, "durationSeconds", 0);
+            auto durationB = JsonIntField(b, "durationSeconds", 0);
+            if (durationA <= 0 || durationB <= 0)
+            {
+                // 長さ未定同士・未定と確定の重なりは「競合なし」と言い切らない。
+                if (*startA == *startB)
+                {
+                    conflicts.push_back({
+                        { "a", i }, { "b", j }, { "reason", "unknown-duration" },
+                    });
+                }
+                continue;
+            }
+            long long endA = *startA + durationA * 1000;
+            long long endB = *startB + durationB * 1000;
+            if (*startA < endB && *startB < endA)
+            {
+                conflicts.push_back({
+                    { "a", i }, { "b", j }, { "reason", "overlap" },
+                });
+            }
+        }
+    }
+    return conflicts;
 }
 
 #include "Html5Engine.inl"
