@@ -17,6 +17,8 @@ export type Reservation = EventReference & {
     expireTimeUnixMillis: number | null;
     // シリーズ予約 (実行後も次回放送を探すため残す)
     series?: boolean;
+    // 時刻指定予約 (番組に紐付かず、開始時刻と長さだけで実行する)
+    timed?: boolean;
     // 長さ不明の録画に上限を仮置きした場合true
     durationAssumed?: boolean;
 };
@@ -126,6 +128,7 @@ export function makeReservation(
         durationSeconds: duration != null && duration > 0 ? Math.trunc(duration) : assumed ? DEFAULT_RECORD_DURATION_SECONDS : null,
         expireTimeUnixMillis: parseTimeMillis(expireTime ?? (input as any)?.expire_date ?? (input as any)?.expireTime),
         series,
+        timed: (input as any)?.timed === true,
         durationAssumed: assumed || (input as any)?.durationAssumed === true,
     };
 }
@@ -139,6 +142,7 @@ export function reservationKey(r: Reservation): string {
         r.eventId ?? "",
         r.seriesId ?? "",
         r.startTimeUnixMillis ?? "",
+        r.timed ? "timed" : "",
     ].join(":");
 }
 
@@ -155,6 +159,10 @@ export function sameReservationTarget(a: Reservation, b: Reservation): boolean {
         return a.seriesId === b.seriesId;
     }
     if ((a.seriesId == null) !== (b.seriesId == null)) {
+        return false;
+    }
+    // 時刻指定予約と番組予約は、同じサービス・同じ開始時刻でも別物
+    if (!!a.timed !== !!b.timed) {
         return false;
     }
     if (a.eventId !== b.eventId) {
@@ -174,6 +182,7 @@ export type ReservationStatus =
 
 // 照会結果を正直にするための状態判定。開始時刻が取れない単発予約は
 // 「予約済み」ではなく実行不能として区別する。
+// 時刻指定予約はeventIdが無くても開始時刻があれば実行可能 (scheduled)。
 export function reservationStatus(r: Reservation, nowMillis: number): ReservationStatus {
     if (r.expireTimeUnixMillis != null && r.expireTimeUnixMillis < nowMillis) {
         return "expired";
@@ -1198,4 +1207,150 @@ export function buildEpgUserAgent(input: EpgUserAgentInput = {}): string {
     const maker = formatMakerId(input.makerId);
     const version = uaToken(input.browserVersion, "1.0.0").replace(/\s+/g, "");
     return `${model} EPG/1.0 (4K,4K;${maker};${model};0001;0001;) TVTDataBroadcastingHybrid/${version}`;
+}
+
+// ---------------------------------------------------------------
+// 時刻指定予約と、番組表の変更への予約追随。
+// ---------------------------------------------------------------
+
+// 番組に紐付かない時刻指定予約を作る。serviceRefはサービスを特定できる
+// 参照 (EventReference相当のオブジェクトまたはarib://形式) で、
+// eventId/seriesIdは保持しない。開始時刻が取れなければnull。
+export function makeTimedReservation(
+    kind: ReservationKind,
+    serviceRef: unknown,
+    startMs: unknown,
+    durationSeconds?: unknown,
+): Reservation | null {
+    const ref = parseEventReference(serviceRef, {});
+    const start = parseTimeMillis(startMs);
+    if (ref == null || start == null || start <= 0) {
+        return null;
+    }
+    const duration = finiteNumber(durationSeconds);
+    const assumed = kind === "record" && !(duration != null && duration > 0);
+    return {
+        originalNetworkId: ref.originalNetworkId,
+        transportStreamId: ref.transportStreamId,
+        serviceId: ref.serviceId,
+        eventId: null,
+        seriesId: null,
+        kind,
+        startTimeUnixMillis: start,
+        durationSeconds: duration != null && duration > 0
+            ? Math.trunc(duration)
+            : assumed ? DEFAULT_RECORD_DURATION_SECONDS : null,
+        expireTimeUnixMillis: null,
+        series: false,
+        timed: true,
+        durationAssumed: assumed,
+    };
+}
+
+export type FollowableProgram = {
+    originalNetworkId?: number | null,
+    transportStreamId?: number | null,
+    serviceId?: number | null,
+    eventId?: number | null,
+    startMs: number,
+    durationSeconds: number,
+    [key: string]: unknown,
+};
+
+export type FollowReservationOptions = {
+    // falseなら一切追随しない (設定で無効化された場合)
+    enabled?: boolean,
+    // 延長として許容する上限秒数 (既定2時間)。超えた分は切り詰める。
+    maxExtensionSeconds?: number,
+    // 開始時刻が前倒しされてよい上限秒数 (既定1時間)。
+    // これを超えて過去側へずれた番組には追随しない。
+    maxStartAdvanceSeconds?: number,
+    // 現在時刻。渡された場合、開始が大きく過去になった番組には追随しない。
+    nowMs?: number,
+};
+
+export type ReservationFollowChange = {
+    before: Reservation,
+    after: Reservation,
+};
+
+export type FollowReservationResult = {
+    reservations: Reservation[],
+    changed: boolean,
+    changes: ReservationFollowChange[],
+};
+
+function programIdField(program: FollowableProgram, camel: string, snake: string): number | null {
+    const value = finiteNumber(program[camel] ?? program[snake]);
+    return value != null && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+// eventIdとサービスが一致する番組の開始・長さへ予約を追随させる。
+// 時刻指定予約・シリーズ予約・eventId不明の予約は対象外。
+// 安全側の規則:
+//  - サービスIDが取れない番組とは一致させない
+//  - 開始が上限を超えて前倒しされた、または現在より大きく過去になった
+//    番組には追随しない (別番組への誤追随や過去予約化を防ぐ)
+//  - 長さの延長は上限で切り詰める。短縮はそのまま追随する。
+export function followReservationChanges(
+    reservations: Reservation[],
+    programs: FollowableProgram[],
+    options: FollowReservationOptions = {},
+): FollowReservationResult {
+    if (options.enabled === false) {
+        return { reservations: [...reservations], changed: false, changes: [] };
+    }
+    const maxExtension = Math.max(0, Math.floor(options.maxExtensionSeconds ?? 2 * 60 * 60));
+    const maxAdvance = Math.max(0, Math.floor(options.maxStartAdvanceSeconds ?? 60 * 60));
+    const nowMs = finiteNumber(options.nowMs);
+    const changes: ReservationFollowChange[] = [];
+    const result = reservations.map((reservation) => {
+        if (reservation.timed || reservation.series || reservation.seriesId != null
+            || reservation.eventId == null || reservation.startTimeUnixMillis == null) {
+            return reservation;
+        }
+        const program = programs.find((p) => {
+            const eventId = programIdField(p, "eventId", "event_id");
+            const serviceId = programIdField(p, "serviceId", "service_id");
+            if (eventId !== reservation.eventId || serviceId !== reservation.serviceId) {
+                return false;
+            }
+            const onid = programIdField(p, "originalNetworkId", "original_network_id");
+            const tsid = programIdField(p, "transportStreamId", "transport_stream_id");
+            if (onid != null && onid !== reservation.originalNetworkId) {
+                return false;
+            }
+            if (tsid != null && tsid !== reservation.transportStreamId) {
+                return false;
+            }
+            return Number.isFinite(p.startMs) && Number.isFinite(p.durationSeconds) && p.durationSeconds > 0;
+        });
+        if (program == null) {
+            return reservation;
+        }
+        const oldStart = reservation.startTimeUnixMillis;
+        const newStart = Math.trunc(program.startMs);
+        if (oldStart - newStart > maxAdvance * 1000) {
+            return reservation;
+        }
+        if (nowMs != null && oldStart >= nowMs && newStart < nowMs - 60_000) {
+            return reservation;
+        }
+        let newDuration = Math.trunc(program.durationSeconds);
+        if (reservation.durationSeconds != null && !reservation.durationAssumed) {
+            newDuration = Math.min(newDuration, reservation.durationSeconds + maxExtension);
+        }
+        if (newStart === oldStart && newDuration === reservation.durationSeconds) {
+            return reservation;
+        }
+        const after: Reservation = {
+            ...reservation,
+            startTimeUnixMillis: newStart,
+            durationSeconds: newDuration,
+            durationAssumed: false,
+        };
+        changes.push({ before: reservation, after });
+        return after;
+    });
+    return { reservations: result, changed: changes.length > 0, changes };
 }

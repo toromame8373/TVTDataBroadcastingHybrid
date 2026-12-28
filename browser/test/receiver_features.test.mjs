@@ -43,6 +43,8 @@ import {
     sortRecordings,
     buildEpgUserAgent,
     formatMakerId,
+    makeTimedReservation,
+    followReservationChanges,
 } from "../src/receiver_features.ts";
 
 const defaults = { originalNetworkId: 0x7fe0, transportStreamId: 0x7fe0, serviceId: 0x0400, eventId: null, seriesId: null };
@@ -380,4 +382,66 @@ test("epg user agent prefers override and zero-pads the maker id", () => {
     assert.doesNotMatch(buildEpgUserAgent({ modelName: "A\r\nB;C" }), /[\r\n;]C/);
     assert.equal(formatMakerId(0), "000000");
     assert.equal(formatMakerId("1234567"), "1234567");
+});
+
+test("timed reservations keep timed flag and are scheduled without an event", () => {
+    const start = Date.parse("2027-01-01T12:00:00+09:00");
+    const timed = makeTimedReservation("record", defaults, start, 1800);
+    assert.ok(timed);
+    assert.equal(timed.timed, true);
+    assert.equal(timed.eventId, null);
+    assert.equal(reservationStatus(timed, start - 1000), "scheduled");
+    const normalized = normalizeReservations([timed]);
+    assert.equal(normalized.length, 1);
+    assert.equal(normalized[0].timed, true);
+    assert.equal(normalized[0].startTimeUnixMillis, start);
+    // 同じ開始時刻の番組予約とは別物として扱う
+    const program = makeReservation("record", { ...defaults, event_id: null }, defaults, start, 1800);
+    assert.equal(sameReservationTarget(timed, program), false);
+    assert.equal(makeTimedReservation("record", defaults, null, 1800), null);
+    assert.equal(makeTimedReservation("record", {}, start, 1800), null);
+    const tune = makeTimedReservation("tune", "arib://7fe0.7fe0.0400", start);
+    assert.equal(tune.durationSeconds, null);
+    assert.equal(reservationStatus(tune, start - 1000), "scheduled");
+});
+
+test("reservations follow program start and duration changes safely", () => {
+    const start = Date.parse("2027-01-01T12:00:00+09:00");
+    const reservation = makeReservation("record", { ...defaults, event_id: 10 }, defaults, start, 1800);
+    const program = {
+        originalNetworkId: defaults.originalNetworkId,
+        transportStreamId: defaults.transportStreamId,
+        serviceId: defaults.serviceId,
+        eventId: 10,
+        startMs: start + 600_000,
+        durationSeconds: 3600,
+    };
+    const followed = followReservationChanges([reservation], [program], { nowMs: start - 3600_000 });
+    assert.equal(followed.changed, true);
+    assert.equal(followed.changes.length, 1);
+    assert.equal(followed.reservations[0].startTimeUnixMillis, start + 600_000);
+    assert.equal(followed.reservations[0].durationSeconds, 3600);
+    // 変更が無ければchangedはfalse
+    const same = followReservationChanges(followed.reservations, [program], { nowMs: start - 3600_000 });
+    assert.equal(same.changed, false);
+    // サービスが違う番組には追随しない
+    const otherService = followReservationChanges([reservation],
+        [{ ...program, serviceId: defaults.serviceId + 1 }], { nowMs: start - 3600_000 });
+    assert.equal(otherService.changed, false);
+    // 延長は上限 (既定2時間) で切り詰める
+    const extended = followReservationChanges([reservation],
+        [{ ...program, durationSeconds: 1800 + 5 * 3600 }], { nowMs: start - 3600_000 });
+    assert.equal(extended.reservations[0].durationSeconds, 1800 + 2 * 3600);
+    // 大きく前倒しされた番組には追随しない
+    const advanced = followReservationChanges([reservation],
+        [{ ...program, startMs: start - 2 * 3600_000 }], { nowMs: start - 3 * 3600_000 });
+    assert.equal(advanced.changed, false);
+    // 開始が大きく過去になった番組には追随しない
+    const past = followReservationChanges([reservation],
+        [{ ...program, startMs: start - 600_000 }], { nowMs: start - 60_000 });
+    assert.equal(past.changed, false);
+    // 無効化・時刻指定予約は対象外
+    assert.equal(followReservationChanges([reservation], [program], { enabled: false }).changed, false);
+    const timed = makeTimedReservation("record", defaults, start, 1800);
+    assert.equal(followReservationChanges([timed], [program], { nowMs: start - 3600_000 }).changed, false);
 });
