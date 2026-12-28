@@ -66,6 +66,7 @@ using namespace Microsoft::WRL;
 #define WM_APP_DB4K (WM_APP + 5)
 #define WM_APP_IRDID (WM_APP + 6)
 #define WM_APP_COMPANION (WM_APP + 7)
+#define WM_APP_SDTT (WM_APP + 8)
 
 // サイドパネル向けメッセージ
 #define WM_APP_ON_PANEL_COLOR_CHANGE (WM_APP + 0)
@@ -588,6 +589,11 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     // 応じて主/副音声の選択を試みる (番組ごとに一度だけ)。
     void ApplyCaptionAudioMode();
     std::string captionAudioAppliedKey;
+    // SDTT (ソフトウェアダウンロードトリガ) 更新通知。
+    // ストリームコールバック (TSスレッド) から触るためatomicで持つ。
+    std::atomic<bool> sdttNoticeEnabled{ true };
+    std::atomic<uint64_t> lastSdttSectionKey{ 0 };
+    std::atomic<ULONGLONG> lastSdttNoticeTick{ 0 };
     // 外部端末連携 (既定では無効)
     std::atomic<bool> companionRunning{ false };
     std::thread companionThread;
@@ -706,6 +712,63 @@ bool CDataBroadcastingWV2::GetPluginInfo(TVTest::PluginInfo* pInfo)
 BOOL CALLBACK CDataBroadcastingWV2::StreamCallback(BYTE* pData, void* pClientData)
 {
     auto pThis = (CDataBroadcastingWV2*)pClientData;
+    // SDTT (table_id 0xC3、PID 0x0028) のセクション開始だけを軽く検出して
+    // 通知する。ダウンロードの実行はしない。パケット自体は従来どおり
+    // キューへ流し、破棄もしない。SdttNotice=0で無効。
+    if (pThis->sdttNoticeEnabled.load(std::memory_order_relaxed)
+        && pData[0] == 0x47
+        && (pData[1] & 0x40) != 0
+        && (((pData[1] << 8) | pData[2]) & 0x1fff) == 0x0028
+        && (pData[1] & 0x80) == 0)
+    {
+        int adaptationControl = (pData[3] >> 4) & 0x03;
+        int offset = 4;
+        if (adaptationControl == 2 || adaptationControl == 3)
+        {
+            offset += 1 + pData[4];
+        }
+        if ((adaptationControl == 1 || adaptationControl == 3)
+            && offset < 188)
+        {
+            int sectionOffset = offset + 1 + pData[offset];
+            if (sectionOffset + 8 <= 188 && pData[sectionOffset] == 0xc3)
+            {
+                int sectionLength = ((pData[sectionOffset + 1] & 0x0f) << 8)
+                    | pData[sectionOffset + 2];
+                int sectionEnd = sectionOffset + 3 + sectionLength;
+                // 重複抑止キー: セクションヘッダと、同一パケット内に
+                // 収まる場合は末尾CRCまで含めたハッシュ。
+                uint64_t key = 1469598103934665603ULL;
+                auto mix = [&key](BYTE value) {
+                    key ^= value;
+                    key *= 1099511628211ULL;
+                };
+                for (int i = 0; i < 8; i++)
+                {
+                    mix(pData[sectionOffset + i]);
+                }
+                if (sectionEnd <= 188 && sectionLength >= 9)
+                {
+                    for (int i = sectionEnd - 4; i < sectionEnd; i++)
+                    {
+                        mix(pData[i]);
+                    }
+                }
+                ULONGLONG tick = GetTickCount64();
+                ULONGLONG lastTick = pThis->lastSdttNoticeTick.load(std::memory_order_relaxed);
+                if (key != pThis->lastSdttSectionKey.load(std::memory_order_relaxed)
+                    && (lastTick == 0 || tick - lastTick >= 60000))
+                {
+                    pThis->lastSdttSectionKey.store(key, std::memory_order_relaxed);
+                    pThis->lastSdttNoticeTick.store(tick, std::memory_order_relaxed);
+                    if (pThis->hMessageWnd)
+                    {
+                        PostMessageW(pThis->hMessageWnd, WM_APP_SDTT, 0, 0);
+                    }
+                }
+            }
+        }
+    }
     if (pThis->packetQueue.enqueuePacket(pData))
     {
         PostMessageW(pThis->hMessageWnd, WM_APP_PACKET, 0, 0);
@@ -1040,6 +1103,8 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
                     pThis->ResizeVideoWindow();
                 }
             }
+            pThis->sdttNoticeEnabled = BroadcastSettings::ParseBroadcastBool(
+                pThis->GetIniItem(L"SdttNotice", L"1"), true);
             pThis->CheckDB4K();
             pThis->CheckReservations();
             pThis->ApplyCaptionAudioMode();
@@ -1063,6 +1128,16 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
     case WM_APP_COMPANION:
     {
         pThis->ProcessCompanionQueue();
+        break;
+    }
+    case WM_APP_SDTT:
+    {
+        // SDTT受信の通知のみ。ダウンロード実行や書き換えはしない。
+        pThis->m_pApp->AddLog(L"ソフトウェア更新情報 (SDTT) を受信しました。ダウンロードは実行しません。",
+            TVTest::LOG_TYPE_INFORMATION);
+        pThis->ShowInfoList("ソフトウェア更新情報",
+            nlohmann::json::array({ "ソフトウェア更新情報 (SDTT) を受信しました。ダウンロードは実行しません。" }),
+            15000);
         break;
     }
     case WM_APP_RESIZE:
@@ -2180,6 +2255,8 @@ bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
         {
             this->ShowRemoteControlDialog();
         }
+        this->sdttNoticeEnabled = BroadcastSettings::ParseBroadcastBool(
+            this->GetIniItem(L"SdttNotice", L"1"), true);
         m_pApp->SetStreamCallback(0, StreamCallback, this);
         m_pApp->SetWindowMessageCallback(WindowMessageCallback, this);
         if (this->useTVTestVolume)
