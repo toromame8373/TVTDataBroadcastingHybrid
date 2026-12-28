@@ -24,6 +24,17 @@ import {
     sameReservationTarget,
     sanitizeKeyCodes,
     ttmlCueAt,
+    genreInfo,
+    normalizeSearchText,
+    searchPrograms,
+    programProgress,
+    nowNextPrograms,
+    addViewingHistory,
+    normalizeViewingHistory,
+    signalQuality,
+    parseStreamingLinkTemplates,
+    buildStreamingLinks,
+    buildChannelBanner,
 } from "../src/receiver_features.ts";
 
 const defaults = { originalNetworkId: 0x7fe0, transportStreamId: 0x7fe0, serviceId: 0x0400, eventId: null, seriesId: null };
@@ -164,4 +175,88 @@ test("html5 font css covers square, round, serif and monospace", () => {
     assert.match(css, /local-bold-round\.ttf/);
     assert.match(css, /data-font="serif"/);
     assert.match(css, /data-font="monospace"/);
+});
+
+test("genre names and colors come from the content nibble", () => {
+    assert.equal(genreInfo(0).name, "ニュース／報道");
+    assert.equal(genreInfo(7).name, "アニメ／特撮");
+    assert.equal(genreInfo(99).name, "その他");
+    assert.equal(genreInfo(null).name, "その他");
+});
+
+test("program search normalizes kana and width, ANDs keywords", () => {
+    const base = Date.parse("2027-01-01T12:00:00+09:00");
+    const programs = [
+        { title: "アニメ劇場", text: "第1話", genreLevel1: 7, startMs: base, durationSeconds: 1800 },
+        { title: "ニュース速報", text: "アニメ関連", genreLevel1: 0, startMs: base + 3600000, durationSeconds: 600 },
+        { title: "ドラマＡＢＣ", text: "", genreLevel1: 3, startMs: base + 7200000, durationSeconds: 3600 },
+    ];
+    assert.equal(normalizeSearchText("アニメ ＡＢＣ"), "あにめ abc");
+    assert.equal(searchPrograms(programs, "あにめ").length, 2);
+    assert.equal(searchPrograms(programs, "アニメ 劇場").length, 1);
+    assert.equal(searchPrograms(programs, "abc").length, 1);
+    assert.equal(searchPrograms(programs, "", { genreLevel1: 0 }).length, 1);
+    assert.equal(searchPrograms(programs, "", { fromMs: base + 3600000 }).length, 2);
+});
+
+test("program progress and now/next agree", () => {
+    const base = Date.parse("2027-01-01T12:00:00+09:00");
+    const programs = [
+        { title: "a", startMs: base, durationSeconds: 3600 },
+        { title: "b", startMs: base + 3600000, durationSeconds: 3600 },
+    ];
+    const progress = programProgress(base, 3600, base + 1800000);
+    assert.equal(progress.state, "onair");
+    assert.equal(progress.ratio, 0.5);
+    assert.equal(progress.remainingSeconds, 1800);
+    const { current, next } = nowNextPrograms(programs, base + 1800000);
+    assert.equal(current.title, "a");
+    assert.equal(next.title, "b");
+});
+
+test("viewing history dedupes, counts and caps", () => {
+    const entry = {
+        originalNetworkId: 1, transportStreamId: 2, serviceId: 3,
+        serviceName: "s", channelName: "c", lastWatchedMs: 1000,
+    };
+    let list = addViewingHistory([], entry);
+    list = addViewingHistory(list, { ...entry, lastWatchedMs: 2000 });
+    assert.equal(list.length, 1);
+    assert.equal(list[0].watchCount, 2);
+    assert.equal(normalizeViewingHistory(list).length, 1);
+    assert.deepEqual(normalizeViewingHistory("x"), []);
+    assert.deepEqual(normalizeViewingHistory([{ serviceId: 1 }]), []);
+});
+
+test("signal quality classifies level and errors", () => {
+    assert.equal(signalQuality({ signalLevelDb: 20 }).level, "good");
+    assert.equal(signalQuality({ signalLevelDb: 10 }).level, "fair");
+    assert.equal(signalQuality({ signalLevelDb: 3 }).level, "poor");
+    assert.equal(signalQuality({ signalLevelDb: 20, errorPackets: 5000 }).level, "fair");
+    assert.equal(signalQuality({}).level, "unknown");
+});
+
+test("streaming links require https templates with a title slot", () => {
+    const templates = parseStreamingLinkTemplates(
+        "検索|https://example.invalid/search?q={title};bad|http://example.invalid/{title};no|https://example.invalid/",
+    );
+    assert.equal(templates.length, 1);
+    const links = buildStreamingLinks("番組 名", templates);
+    assert.equal(links[0].url, "https://example.invalid/search?q=" + encodeURIComponent("番組 名"));
+    assert.deepEqual(buildStreamingLinks("  ", templates), []);
+});
+
+test("channel banner model carries genre, time range and progress", () => {
+    const base = Date.parse("2027-01-01T12:00:00+09:00");
+    const banner = buildChannelBanner({
+        serviceName: "svc",
+        channelName: "ch",
+        program: { title: "t", genreLevel1: 1, startMs: base, durationSeconds: 3600 },
+        signal: signalQuality({ signalLevelDb: 20 }),
+        nowMs: base + 1800000,
+    });
+    assert.equal(banner.genreName, "スポーツ");
+    assert.equal(banner.progressPercent, 50);
+    assert.equal(banner.signalLabel, "良好");
+    assert.match(banner.timeRange, /^\d{2}:\d{2}–\d{2}:\d{2}$/);
 });

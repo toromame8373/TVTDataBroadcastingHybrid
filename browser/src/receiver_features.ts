@@ -530,3 +530,327 @@ export function html5FontCss(mode: FontAssignmentMode, basePath: string): string
         `.arib-monospace, [data-font="monospace"] { font-family: ${stacks.monospace}; }`,
     ].join("\n");
 }
+
+// ---------------------------------------------------------------
+// 番組表まわり: ジャンル、検索、現在/次番組、進捗。
+// 放送SI由来の情報だけを使い、外部メタデータには依存しない。
+// ---------------------------------------------------------------
+export type ProgramSummary = {
+    title: string,
+    text?: string,
+    serviceName?: string,
+    genreLevel1?: number | null,
+    startMs: number,
+    durationSeconds: number,
+    eventId?: number | null,
+};
+
+const genreTable: { name: string, color: string }[] = [
+    { name: "ニュース／報道", color: "#4a7ebb" },
+    { name: "スポーツ", color: "#3d9970" },
+    { name: "情報／ワイドショー", color: "#e0a458" },
+    { name: "ドラマ", color: "#b565a7" },
+    { name: "音楽", color: "#7d6fb8" },
+    { name: "バラエティ", color: "#d97742" },
+    { name: "映画", color: "#8c6d4f" },
+    { name: "アニメ／特撮", color: "#4fa3a5" },
+    { name: "ドキュメンタリー／教養", color: "#6b8e5a" },
+    { name: "劇場／公演", color: "#a5526e" },
+    { name: "趣味／教育", color: "#5a7d9a" },
+    { name: "福祉", color: "#7a9e7e" },
+    { name: "予備", color: "#888888" },
+    { name: "予備", color: "#888888" },
+    { name: "拡張", color: "#888888" },
+    { name: "その他", color: "#666666" },
+];
+
+export function genreInfo(level1: unknown): { name: string, color: string } {
+    const n = finiteNumber(level1);
+    if (n == null || n < 0 || n > 0x0f) {
+        return { name: "その他", color: "#666666" };
+    }
+    return genreTable[Math.floor(n)];
+}
+
+// 検索用の正規化: 全角半角・大小・カタカナ/ひらがなの揺れを吸収する。
+export function normalizeSearchText(value: unknown): string {
+    if (typeof value !== "string") {
+        return "";
+    }
+    return value.normalize("NFKC").toLowerCase()
+        .replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60))
+        .replace(/[\s　]+/g, " ")
+        .trim();
+}
+
+export type ProgramSearchOptions = {
+    genreLevel1?: number | null,
+    fromMs?: number | null,
+    limit?: number,
+};
+
+// キーワードは空白区切りのAND。タイトル・概要・サービス名・ジャンル名を対象にする。
+export function searchPrograms(
+    programs: ProgramSummary[],
+    query: string,
+    options: ProgramSearchOptions = {},
+): ProgramSummary[] {
+    const keywords = normalizeSearchText(query).split(" ").filter((k) => k.length > 0);
+    const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
+    const results = programs.filter((p) => {
+        if (options.genreLevel1 != null && p.genreLevel1 !== options.genreLevel1) {
+            return false;
+        }
+        if (options.fromMs != null && p.startMs + p.durationSeconds * 1000 <= options.fromMs) {
+            return false;
+        }
+        if (keywords.length === 0) {
+            return true;
+        }
+        const haystack = normalizeSearchText(
+            `${p.title} ${p.text ?? ""} ${p.serviceName ?? ""} ${genreInfo(p.genreLevel1).name}`,
+        );
+        return keywords.every((k) => haystack.includes(k));
+    });
+    results.sort((a, b) => a.startMs - b.startMs);
+    return results.slice(0, limit);
+}
+
+export type ProgramProgress = {
+    state: "before" | "onair" | "after" | "unknown",
+    ratio: number,
+    remainingSeconds: number | null,
+};
+
+export function programProgress(
+    startMs: number,
+    durationSeconds: number,
+    nowMs: number,
+): ProgramProgress {
+    if (!Number.isFinite(startMs) || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+        return { state: "unknown", ratio: 0, remainingSeconds: null };
+    }
+    const endMs = startMs + durationSeconds * 1000;
+    if (nowMs < startMs) {
+        return { state: "before", ratio: 0, remainingSeconds: Math.ceil((startMs - nowMs) / 1000) };
+    }
+    if (nowMs >= endMs) {
+        return { state: "after", ratio: 1, remainingSeconds: 0 };
+    }
+    return {
+        state: "onair",
+        ratio: (nowMs - startMs) / (durationSeconds * 1000),
+        remainingSeconds: Math.ceil((endMs - nowMs) / 1000),
+    };
+}
+
+export function nowNextPrograms(
+    programs: ProgramSummary[],
+    nowMs: number,
+): { current: ProgramSummary | null, next: ProgramSummary | null } {
+    const sorted = [...programs].sort((a, b) => a.startMs - b.startMs);
+    let current: ProgramSummary | null = null;
+    let next: ProgramSummary | null = null;
+    for (const p of sorted) {
+        if (p.startMs <= nowMs && nowMs < p.startMs + p.durationSeconds * 1000) {
+            current = p;
+        } else if (p.startMs > nowMs && next == null) {
+            next = p;
+        }
+    }
+    return { current, next };
+}
+
+// ---------------------------------------------------------------
+// 視聴履歴（最近見たチャンネル）
+// ---------------------------------------------------------------
+export type ViewingHistoryEntry = {
+    originalNetworkId: number,
+    transportStreamId: number,
+    serviceId: number,
+    serviceName: string,
+    channelName: string,
+    lastWatchedMs: number,
+    watchCount: number,
+};
+
+export const VIEWING_HISTORY_LIMIT = 50;
+
+function historyKey(e: ViewingHistoryEntry): string {
+    return `${e.originalNetworkId}.${e.transportStreamId}.${e.serviceId}`;
+}
+
+export function normalizeViewingHistory(value: unknown): ViewingHistoryEntry[] {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+    const entries: ViewingHistoryEntry[] = [];
+    for (const item of value) {
+        if (item == null || typeof item !== "object") {
+            continue;
+        }
+        const o = item as Record<string, unknown>;
+        const onid = finiteNumber(o.originalNetworkId);
+        const tsid = finiteNumber(o.transportStreamId);
+        const sid = finiteNumber(o.serviceId);
+        const last = finiteNumber(o.lastWatchedMs);
+        if (onid == null || tsid == null || sid == null || last == null) {
+            continue;
+        }
+        entries.push({
+            originalNetworkId: Math.floor(onid),
+            transportStreamId: Math.floor(tsid),
+            serviceId: Math.floor(sid),
+            serviceName: typeof o.serviceName === "string" ? o.serviceName.slice(0, 64) : "",
+            channelName: typeof o.channelName === "string" ? o.channelName.slice(0, 64) : "",
+            lastWatchedMs: last,
+            watchCount: Math.max(1, Math.floor(finiteNumber(o.watchCount) ?? 1)),
+        });
+    }
+    entries.sort((a, b) => b.lastWatchedMs - a.lastWatchedMs);
+    return entries.slice(0, VIEWING_HISTORY_LIMIT);
+}
+
+export function addViewingHistory(
+    list: ViewingHistoryEntry[],
+    entry: Omit<ViewingHistoryEntry, "watchCount">,
+    limit: number = VIEWING_HISTORY_LIMIT,
+): ViewingHistoryEntry[] {
+    const cap = Math.max(1, Math.min(VIEWING_HISTORY_LIMIT, Math.floor(limit)));
+    const key = historyKey({ ...entry, watchCount: 1 });
+    const existing = list.find((e) => historyKey(e) === key);
+    const rest = list.filter((e) => historyKey(e) !== key);
+    const merged: ViewingHistoryEntry = {
+        ...entry,
+        watchCount: (existing?.watchCount ?? 0) + 1,
+    };
+    return [merged, ...rest]
+        .sort((a, b) => b.lastWatchedMs - a.lastWatchedMs)
+        .slice(0, cap);
+}
+
+// ---------------------------------------------------------------
+// 信号状態の分類
+// ---------------------------------------------------------------
+export type SignalQuality = {
+    level: "good" | "fair" | "poor" | "unknown",
+    label: string,
+};
+
+export function signalQuality(input: {
+    signalLevelDb?: number | null,
+    errorPackets?: number | null,
+    dropPackets?: number | null,
+}): SignalQuality {
+    const db = finiteNumber(input.signalLevelDb);
+    const errors = (finiteNumber(input.errorPackets) ?? 0) + (finiteNumber(input.dropPackets) ?? 0);
+    if (db == null && errors === 0) {
+        return { level: "unknown", label: "不明" };
+    }
+    // 信号レベルはチューナー依存のため目安。エラーが多ければ一段落とす。
+    let score = db == null ? 1 : db >= 15 ? 2 : db >= 8 ? 1 : 0;
+    if (errors > 1000) {
+        score = Math.max(0, score - 1);
+    }
+    if (score >= 2) {
+        return { level: "good", label: "良好" };
+    }
+    if (score === 1) {
+        return { level: "fair", label: "普通" };
+    }
+    return { level: "poor", label: "弱い" };
+}
+
+// ---------------------------------------------------------------
+// 配信リンク: 設定テンプレートから検索URLを組み立てて開くだけ。
+// 形式は "ラベル|https://example.invalid/search?q={title};..." 。
+// https 以外と {title} の無いテンプレートは受け付けない。
+// ---------------------------------------------------------------
+export type StreamingLinkTemplate = { label: string, urlTemplate: string };
+export type StreamingLink = { label: string, url: string };
+
+export function parseStreamingLinkTemplates(value: unknown): StreamingLinkTemplate[] {
+    if (typeof value !== "string") {
+        return [];
+    }
+    const templates: StreamingLinkTemplate[] = [];
+    for (const part of value.split(";")) {
+        const sep = part.indexOf("|");
+        if (sep <= 0) {
+            continue;
+        }
+        const label = part.slice(0, sep).trim().slice(0, 32);
+        const urlTemplate = part.slice(sep + 1).trim();
+        if (label.length === 0 || !urlTemplate.startsWith("https://") || !urlTemplate.includes("{title}")) {
+            continue;
+        }
+        try {
+            new URL(urlTemplate.replace("{title}", "x"));
+        } catch {
+            continue;
+        }
+        templates.push({ label, urlTemplate });
+        if (templates.length >= 8) {
+            break;
+        }
+    }
+    return templates;
+}
+
+export function buildStreamingLinks(title: string, templates: StreamingLinkTemplate[]): StreamingLink[] {
+    const trimmed = title.trim();
+    if (trimmed.length === 0) {
+        return [];
+    }
+    return templates.map((t) => ({
+        label: t.label,
+        url: t.urlTemplate.replaceAll("{title}", encodeURIComponent(trimmed)),
+    }));
+}
+
+// ---------------------------------------------------------------
+// チャンネルバナーの表示モデル
+// ---------------------------------------------------------------
+export type ChannelBanner = {
+    serviceName: string,
+    channelName: string,
+    title: string,
+    genreName: string,
+    genreColor: string,
+    timeRange: string,
+    progressPercent: number,
+    signalLabel: string,
+};
+
+function formatClock(ms: number): string {
+    const d = new Date(ms);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+}
+
+export function buildChannelBanner(input: {
+    serviceName: string,
+    channelName?: string,
+    program?: ProgramSummary | null,
+    signal?: SignalQuality | null,
+    nowMs: number,
+}): ChannelBanner {
+    const program = input.program ?? null;
+    const genre = genreInfo(program?.genreLevel1);
+    const progress = program
+        ? programProgress(program.startMs, program.durationSeconds, input.nowMs)
+        : { ratio: 0 };
+    return {
+        serviceName: input.serviceName,
+        channelName: input.channelName ?? "",
+        title: program?.title ?? "",
+        genreName: program ? genre.name : "",
+        genreColor: genre.color,
+        timeRange: program
+            ? `${formatClock(program.startMs)}–${formatClock(program.startMs + program.durationSeconds * 1000)}`
+            : "",
+        progressPercent: Math.round(Math.max(0, Math.min(1, progress.ratio)) * 100),
+        signalLabel: input.signal?.label ?? "",
+    };
+}
