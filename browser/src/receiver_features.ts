@@ -1652,3 +1652,241 @@ export function thumbnailCandidateNames(fileName: string): string[] {
     ];
     return [...new Set(candidates)].map((candidate) => dir + candidate);
 }
+
+// ---------------------------------------------------------------
+// SDTT (ソフトウェアダウンロード告知) セクションの最小パーサ。
+// ヘッダ部の取れる範囲だけを返し、コンテンツループ内部の解釈はしない。
+// 形式が合わない場合はnull。
+// ---------------------------------------------------------------
+export type SdttNotice = {
+    tableId: number,
+    sectionLength: number,
+    // table_id_extension。maker_id (上位8bit) とmodel_id (下位8bit) の組。
+    tableIdExtension: number,
+    makerId: number,
+    modelId: number,
+    versionNumber: number,
+    currentNextIndicator: boolean,
+    sectionNumber: number,
+    lastSectionNumber: number,
+    originalNetworkId: number,
+    transportStreamId: number,
+    serviceId: number,
+    contentsCount: number,
+    // 全受信機共通データ向けの割り当てかどうか
+    updateKind: "common" | "receiver",
+    crcValid: boolean | null,
+};
+
+function mpegCrc32(bytes: Uint8Array, length: number): number {
+    let crc = 0xffffffff;
+    for (let i = 0; i < length; i++) {
+        crc ^= bytes[i] << 24;
+        for (let bit = 0; bit < 8; bit++) {
+            crc = (crc & 0x80000000) !== 0 ? ((crc << 1) ^ 0x04c11db7) : (crc << 1);
+            crc >>>= 0;
+        }
+    }
+    return crc >>> 0;
+}
+
+export function parseSdttSection(bytes: Uint8Array | number[] | null | undefined): SdttNotice | null {
+    if (bytes == null) {
+        return null;
+    }
+    const data = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+    // ヘッダ15バイト + CRC4バイトが最低限必要
+    if (data.length < 19 || data[0] !== 0xc3) {
+        return null;
+    }
+    if ((data[1] & 0x80) === 0) {
+        return null;
+    }
+    const sectionLength = ((data[1] & 0x0f) << 8) | data[2];
+    const totalLength = 3 + sectionLength;
+    if (sectionLength < 16 || data.length < totalLength) {
+        return null;
+    }
+    const u16 = (offset: number) => (data[offset] << 8) | data[offset + 1];
+    const tableIdExtension = u16(3);
+    const crcValid = mpegCrc32(data, totalLength) === 0;
+    return {
+        tableId: data[0],
+        sectionLength,
+        tableIdExtension,
+        makerId: data[3],
+        modelId: data[4],
+        versionNumber: (data[5] >> 1) & 0x1f,
+        currentNextIndicator: (data[5] & 0x01) !== 0,
+        sectionNumber: data[6],
+        lastSectionNumber: data[7],
+        originalNetworkId: u16(8),
+        transportStreamId: u16(10),
+        serviceId: u16(12),
+        contentsCount: data[14],
+        updateKind: tableIdExtension === 0xfffe || tableIdExtension === 0xfffc ? "common" : "receiver",
+        crcValid,
+    };
+}
+
+// 同じSDTT通知を繰り返し表示しないための重複抑止。
+// 保持期限を過ぎたものは再び通知してよい。
+export class SdttNoticeDeduper {
+    private readonly seen = new Map<string, number>();
+    readonly ttlMs: number;
+    readonly limit: number;
+
+    constructor(ttlMs: number = 24 * 60 * 60 * 1000, limit: number = 128) {
+        this.ttlMs = Math.max(0, Math.floor(ttlMs) || 0);
+        this.limit = Math.max(1, Math.floor(limit) || 128);
+    }
+
+    static keyFor(notice: SdttNotice | string): string {
+        if (typeof notice === "string") {
+            return notice;
+        }
+        return [
+            notice.originalNetworkId,
+            notice.transportStreamId,
+            notice.serviceId,
+            notice.tableIdExtension,
+            notice.versionNumber,
+            notice.sectionNumber,
+            notice.contentsCount,
+        ].join(":");
+    }
+
+    // 通知してよければtrueを返し、記録する。期限内の重複はfalse。
+    shouldNotify(notice: SdttNotice | string, nowMs: number = Date.now()): boolean {
+        this.prune(nowMs);
+        const key = SdttNoticeDeduper.keyFor(notice);
+        if (this.seen.has(key)) {
+            return false;
+        }
+        this.seen.set(key, nowMs);
+        while (this.seen.size > this.limit) {
+            const oldest = this.seen.keys().next().value;
+            if (oldest == null) {
+                break;
+            }
+            this.seen.delete(oldest);
+        }
+        return true;
+    }
+
+    prune(nowMs: number = Date.now()): void {
+        for (const [key, seenMs] of this.seen) {
+            if (nowMs - seenMs >= this.ttlMs) {
+                this.seen.delete(key);
+            }
+        }
+    }
+
+    clear(): void {
+        this.seen.clear();
+    }
+
+    get size(): number {
+        return this.seen.size;
+    }
+}
+
+// ---------------------------------------------------------------
+// アクセシビリティ設定 (字幕拡大・高コントラスト・音声ガイド)。
+// ---------------------------------------------------------------
+export type AccessibilitySettings = {
+    captionScale: number,
+    highContrast: boolean,
+    audioGuide: boolean,
+};
+
+function booleanSetting(value: unknown, fallback: boolean): boolean {
+    if (typeof value === "boolean") {
+        return value;
+    }
+    if (typeof value === "number") {
+        return value !== 0;
+    }
+    if (typeof value === "string") {
+        const text = value.trim().toLowerCase();
+        if (["1", "true", "on", "yes"].includes(text)) {
+            return true;
+        }
+        if (["0", "false", "off", "no", ""].includes(text)) {
+            return false;
+        }
+    }
+    return fallback;
+}
+
+export function resolveAccessibilitySettings(input: {
+    captionScale?: unknown,
+    highContrast?: unknown,
+    audioGuide?: unknown,
+    accessibilityCaptionScale?: unknown,
+    accessibilityHighContrast?: unknown,
+} = {}): AccessibilitySettings {
+    const scale = finiteNumber(input.captionScale ?? input.accessibilityCaptionScale);
+    return {
+        captionScale: scale == null ? 100 : Math.max(50, Math.min(200, Math.round(scale))),
+        highContrast: booleanSetting(input.highContrast ?? input.accessibilityHighContrast, false),
+        audioGuide: booleanSetting(input.audioGuide, false),
+    };
+}
+
+// 字幕オーバーレイへ当てるCSS。対象は .arib-caption-overlay と
+// [data-caption-overlay]。拡大は基準フォントサイズへの倍率として出す。
+export function accessibilityCss(settings: AccessibilitySettings): string {
+    const scale = Math.max(50, Math.min(200, Math.round(settings.captionScale || 100)));
+    const lines = [
+        `:root { --arib-caption-scale: ${scale / 100}; }`,
+        `.arib-caption-overlay, [data-caption-overlay] { font-size: calc(32px * ${scale / 100}); }`,
+    ];
+    if (settings.highContrast) {
+        lines.push(
+            `.arib-caption-overlay, [data-caption-overlay] { color: #ffff00 !important; background: #000 !important; text-shadow: none !important; padding: 0.1em 0.4em; }`,
+            `.arib-info-overlay, [data-info-overlay] { color: #fff !important; background: #000 !important; outline: 3px solid #ffff00; }`,
+        );
+    }
+    return lines.join("\n");
+}
+
+export type SpeakTextOptions = {
+    enabled?: boolean,
+    lang?: string,
+    interrupt?: boolean,
+    // テストや差し替え用。未指定ならglobalThis.speechSynthesisを使う。
+    synth?: {
+        speak(utterance: unknown): void,
+        cancel?: () => void,
+    } | null,
+    createUtterance?: (text: string) => { lang?: string },
+};
+
+// 音声ガイド用の読み上げ。speechSynthesisが無ければ何もしない (false)。
+export function speakText(text: string, options: SpeakTextOptions = {}): boolean {
+    const trimmed = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+    if (options.enabled === false || trimmed === "") {
+        return false;
+    }
+    const synth = options.synth !== undefined
+        ? options.synth
+        : (globalThis as any).speechSynthesis ?? null;
+    if (synth == null || typeof synth.speak !== "function") {
+        return false;
+    }
+    let utterance: { lang?: string };
+    if (options.createUtterance != null) {
+        utterance = options.createUtterance(trimmed);
+    } else if (typeof (globalThis as any).SpeechSynthesisUtterance === "function") {
+        utterance = new (globalThis as any).SpeechSynthesisUtterance(trimmed);
+    } else {
+        return false;
+    }
+    utterance.lang = options.lang ?? "ja-JP";
+    if (options.interrupt && typeof synth.cancel === "function") {
+        synth.cancel();
+    }
+    synth.speak(utterance);
+    return true;
+}

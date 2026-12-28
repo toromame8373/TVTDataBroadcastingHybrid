@@ -50,6 +50,11 @@ import {
     DrcsGlyphCache,
     convertAribGaiji,
     thumbnailCandidateNames,
+    parseSdttSection,
+    SdttNoticeDeduper,
+    resolveAccessibilitySettings,
+    accessibilityCss,
+    speakText,
 } from "../src/receiver_features.ts";
 
 const defaults = { originalNetworkId: 0x7fe0, transportStreamId: 0x7fe0, serviceId: 0x0400, eventId: null, seriesId: null };
@@ -524,4 +529,96 @@ test("thumbnail candidate names cover sidecar conventions", () => {
     assert.equal(thumbnailCandidateNames("D:\\rec\\番組.m2ts")[0], "D:\\rec\\番組.jpg");
     assert.equal(thumbnailCandidateNames("/rec/a.b.ts")[0], "/rec/a.b.jpg");
     assert.deepEqual(thumbnailCandidateNames(""), []);
+});
+
+function sdttSection(overrides = {}) {
+    // ヘッダ15バイト + コンテンツ部1バイト + CRC4バイト
+    const body = new Uint8Array(20);
+    body[0] = 0xc3;
+    const sectionLength = body.length - 3;
+    body[1] = 0xb0 | (sectionLength >> 8);
+    body[2] = sectionLength & 0xff;
+    body[3] = overrides.makerId ?? 0x12;
+    body[4] = overrides.modelId ?? 0x34;
+    body[5] = 0xc0 | ((overrides.version ?? 3) << 1) | 1;
+    body[6] = 0;
+    body[7] = 0;
+    body[8] = 0x00; body[9] = 0x04;
+    body[10] = 0x40; body[11] = 0x31;
+    body[12] = 0x03; body[13] = 0xa1; // service_id 929
+    body[14] = overrides.contents ?? 1;
+    body[15] = 0x00;
+    // CRCは検証対象外の組み立てとして0のまま (crcValid=falseになる)
+    return body;
+}
+
+test("sdtt section parses header fields and rejects other tables", () => {
+    const notice = parseSdttSection(sdttSection());
+    assert.ok(notice);
+    assert.equal(notice.tableId, 0xc3);
+    assert.equal(notice.makerId, 0x12);
+    assert.equal(notice.modelId, 0x34);
+    assert.equal(notice.versionNumber, 3);
+    assert.equal(notice.currentNextIndicator, true);
+    assert.equal(notice.originalNetworkId, 4);
+    assert.equal(notice.transportStreamId, 0x4031);
+    assert.equal(notice.serviceId, 929);
+    assert.equal(notice.contentsCount, 1);
+    assert.equal(notice.updateKind, "receiver");
+    assert.equal(parseSdttSection(sdttSection({ makerId: 0xff, modelId: 0xfe })).updateKind, "common");
+    const wrong = sdttSection();
+    wrong[0] = 0xc2;
+    assert.equal(parseSdttSection(wrong), null);
+    assert.equal(parseSdttSection(new Uint8Array([0xc3, 0xb0])), null);
+    assert.equal(parseSdttSection(null), null);
+});
+
+test("sdtt deduper suppresses repeats within the retention window", () => {
+    const deduper = new SdttNoticeDeduper(1000);
+    const notice = parseSdttSection(sdttSection());
+    assert.equal(deduper.shouldNotify(notice, 0), true);
+    assert.equal(deduper.shouldNotify(notice, 500), false);
+    assert.equal(deduper.shouldNotify(parseSdttSection(sdttSection({ version: 4 })), 500), true);
+    // 保持期限を過ぎれば再び通知できる
+    assert.equal(deduper.shouldNotify(notice, 1000), true);
+});
+
+test("accessibility settings clamp scale and parse booleans", () => {
+    assert.deepEqual(resolveAccessibilitySettings({}),
+        { captionScale: 100, highContrast: false, audioGuide: false });
+    assert.deepEqual(
+        resolveAccessibilitySettings({
+            accessibilityCaptionScale: 250,
+            accessibilityHighContrast: 1,
+            audioGuide: "on",
+        }),
+        { captionScale: 200, highContrast: true, audioGuide: true },
+    );
+    assert.equal(resolveAccessibilitySettings({ captionScale: 10 }).captionScale, 50);
+    assert.equal(resolveAccessibilitySettings({ captionScale: "150" }).captionScale, 150);
+    const css = accessibilityCss({ captionScale: 150, highContrast: true, audioGuide: false });
+    assert.match(css, /--arib-caption-scale: 1\.5/);
+    assert.match(css, /calc\(32px \* 1\.5\)/);
+    assert.match(css, /#ffff00/);
+    assert.doesNotMatch(
+        accessibilityCss({ captionScale: 100, highContrast: false, audioGuide: false }),
+        /#ffff00/,
+    );
+});
+
+test("speakText is a no-op without speech synthesis", () => {
+    assert.equal(speakText("案内", { synth: null }), false);
+    assert.equal(speakText("", { synth: { speak() { } } }), false);
+    const spoken = [];
+    const synth = { speak: (u) => spoken.push(u), cancel: () => spoken.push("cancel") };
+    const ok = speakText(" 番組案内 ", {
+        synth,
+        interrupt: true,
+        createUtterance: (text) => ({ text }),
+    });
+    assert.equal(ok, true);
+    assert.equal(spoken[0], "cancel");
+    assert.equal(spoken[1].text, "番組案内");
+    assert.equal(spoken[1].lang, "ja-JP");
+    assert.equal(speakText("案内", { enabled: false, synth, createUtterance: (t) => ({ text: t }) }), false);
 });
