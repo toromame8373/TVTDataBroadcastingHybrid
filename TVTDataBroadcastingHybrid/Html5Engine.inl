@@ -2068,6 +2068,14 @@ static long long UnixMillisNow()
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+// 予約JSONの整数フィールドを読む。null保存が許容される項目
+// (startTimeUnixMillis等) へvalue()を使うと例外になるため型を確認する。
+static long long ReservationIntField(const nlohmann::json& r, const char* key)
+{
+    return r.is_object() && r.contains(key) && r[key].is_number_integer()
+        ? r[key].get<long long>() : 0;
+}
+
 static bool ValidReservation(const nlohmann::json& r)
 {
     if (!r.is_object())
@@ -2186,8 +2194,8 @@ void CDataBroadcastingWV2::CheckReservations()
         nlohmann::json kept = nlohmann::json::array();
         for (auto&& r : this->reservations)
         {
-            long long start = r.value("startTimeUnixMillis", 0LL);
-            long long expire = r.value("expireTimeUnixMillis", 0LL);
+            long long start = ReservationIntField(r, "startTimeUnixMillis");
+            long long expire = ReservationIntField(r, "expireTimeUnixMillis");
             if (expire > 0 && expire < now)
             {
                 changed = true;
@@ -2238,7 +2246,7 @@ void CDataBroadcastingWV2::CheckReservations()
             {
                 TVTest::RecordInfo info = {};
                 info.Size = sizeof(info);
-                long long duration = r.value("durationSeconds", 0LL);
+                long long duration = ReservationIntField(r, "durationSeconds");
                 if (duration <= 0)
                 {
                     // 長さ不明でも無期限録画にしない (上限3時間)
@@ -2284,11 +2292,12 @@ void CDataBroadcastingWV2::ApplyCaptionAudioMode()
     {
         return;
     }
-    this->captionAudioAppliedKey = key;
 
     bool applied = false;
+    bool definitive = false;
     if (auto* event = this->m_pApp->GetCurrentEpgEventInfo(0, false))
     {
+        definitive = true;
         const TVTest::EpgEventAudioInfo* mainAudio = nullptr;
         const TVTest::EpgEventAudioInfo* subAudio = nullptr;
         const TVTest::EpgEventAudioInfo* dualMono = nullptr;
@@ -2381,6 +2390,11 @@ void CDataBroadcastingWV2::ApplyCaptionAudioMode()
         {
             applied = this->m_pApp->SetAudioStream(0);
         }
+    }
+    if (applied || definitive)
+    {
+        // 番組ごとに一度だけ。EPGが取れず未適用の間は再試行する。
+        this->captionAudioAppliedKey = key;
     }
     if (applied)
     {
@@ -3207,7 +3221,7 @@ void CDataBroadcastingWV2::FollowReservationChanges()
         }
         long long eventId = r["eventId"].get<long long>();
         long long oldStart = r["startTimeUnixMillis"].get<long long>();
-        long long oldDuration = r.value("durationSeconds", 0LL);
+        long long oldDuration = ReservationIntField(r, "durationSeconds");
         if (eventId < 0 || eventId > 0xffff || oldStart <= 0
             || oldStart < now - 10 * 60 * 1000)
         {
@@ -3275,7 +3289,7 @@ void CDataBroadcastingWV2::FollowReservationChanges()
             }
         }
         long long newDuration = oldDuration;
-        if (epgDuration > 0)
+        if (epgDuration > 0 && epgDuration <= 7 * 24 * 60 * 60)
         {
             // 終了時刻をEPGに合わせ、開始を寄せた分は長さで吸収する。
             newDuration = (epgStart + epgDuration * 1000 - newStart) / 1000;
@@ -3283,6 +3297,10 @@ void CDataBroadcastingWV2::FollowReservationChanges()
             {
                 // 自動延長の上限は2時間。
                 newDuration = oldDuration + 2 * 60 * 60;
+            }
+            if (oldDuration <= 0 && newDuration > 24 * 60 * 60)
+            {
+                newDuration = 24 * 60 * 60;
             }
             if (newDuration < 60)
             {
@@ -3310,11 +3328,11 @@ void CDataBroadcastingWV2::FollowReservationChanges()
             auto&& r = this->reservations[update.index];
             // 問い合わせ中に置換・追加されていたら触らない。
             if (!r.is_object() || r.value("timed", false)
-                || r.value("startTimeUnixMillis", 0LL) != update.oldStart)
+                || ReservationIntField(r, "startTimeUnixMillis") != update.oldStart)
             {
                 continue;
             }
-            long long expire = r.value("expireTimeUnixMillis", 0LL);
+            long long expire = ReservationIntField(r, "expireTimeUnixMillis");
             r["startTimeUnixMillis"] = update.newStart;
             if (update.newDuration > 0)
             {
@@ -3763,8 +3781,8 @@ nlohmann::json CDataBroadcastingWV2::ReservationsJson()
         nlohmann::json item = reservation;
         if (item.value("timed", false))
         {
-            long long start = item.value("startTimeUnixMillis", 0LL);
-            long long duration = item.value("durationSeconds", 0LL);
+            long long start = ReservationIntField(item, "startTimeUnixMillis");
+            long long duration = ReservationIntField(item, "durationSeconds");
             if (start > 0)
             {
                 item["timeRange"] = FormatClockJst(start) + "–"
@@ -3785,7 +3803,8 @@ nlohmann::json CDataBroadcastingWV2::ReservationsJson()
         results.push_back(item);
     }
     std::sort(results.begin(), results.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
-        return a.value("startTimeUnixMillis", 0LL) < b.value("startTimeUnixMillis", 0LL);
+        return ReservationIntField(a, "startTimeUnixMillis")
+            < ReservationIntField(b, "startTimeUnixMillis");
     });
     return results;
 }
@@ -4380,7 +4399,7 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         // パストラバーサルはファイル名検証と正規化後プレフィックス確認で防ぐ。
         auto name = queryParam("name");
         auto directory = TrimWideSetting(this->GetIniItem(L"RecordingDirectory", L""));
-        bool validName = !name.empty() && name.size() <= 255
+        bool validName = !name.empty() && name.size() <= 512
             && name.find('/') == std::string::npos
             && name.find('\\') == std::string::npos
             && name.find(':') == std::string::npos
