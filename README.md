@@ -113,7 +113,7 @@ EnableHybridcast=1
 | `AutoStartBroadcastAIT` | TSで伝送されるAIT(0x74)のAUTOSTARTを自動起動 |
 | `Html5UserAgent` / `Html5UserAgentBS4K` | HTML5アプリに送るUser-Agent（全体を上書き） |
 | `Html5UserAgentFormat` | 既定User-Agentの組み立て形式。`standard`（既定、ブラウザ既定の末尾に追加）／`detailed`（放送サービス情報と受信機情報を括弧内にまとめる）／`token`（製品トークンを先頭に置く）／`legacy`（製品トークンの後ろにブラウザ既定を続ける） |
-| `FontAssignmentMode` | フォント割り当て。`split`（既定、丸ゴシック系と角ゴシック系を使い分ける）／`shared`（丸ゴシック系の1書体を共通で使う。太字のウェイトは保持） |
+| `FontAssignmentMode` | フォント割り当て。`split`（既定、丸ゴシック系と角ゴシック系を使い分ける）／`shared`（丸ゴシック系の1書体を共通で使う。太字のウェイトは保持）／`pair`（角ゴシックは別、丸と太丸は丸ゴシック1ファイルを共用） |
 | `Html5KeyCodes` / `Html5KeySetValues` | リモコンキーコードの上書き |
 | `BroadcastObjectTypes` | 放送映像objectとして扱うMIMEタイプ |
 | `Html5Debug` | 1でHTML5エンジンのDevToolsとログを有効化 |
@@ -138,6 +138,14 @@ EnableHybridcast=1
 | `StreamingLinkTemplates` | 配信・検索リンクのテンプレート。`ラベル|https://example.invalid/search?q={title}` を `;` 区切りで複数指定可。https以外と `{title}` の無いものは無効 |
 | `RecordingDirectory` | 録画一覧表示の対象フォルダ（`.ts` / `.m2ts` / `.mp4` / `.mkv` を新しい順に表示。削除はしない） |
 | `RecordingCleanupThresholdGB` | 空き容量がこのGB数を下回ったら、古い録画を削除候補として提示する（0=無効、既定。実際の削除は行わない） |
+| `EpgUserAgent` | EPG用途User-Agentの全体上書き（空=既定の組み立て。プラグインが公開する値で、TVTest本体のEPG取得には適用されません） |
+| `ReservationFollowChanges` | 1（既定）で既存予約を開始・長さの変更に追随させる（延長上限は元の長さ+2時間。0で無効。新規の自動予約はしません） |
+| `CaptionLanguage` | 字幕の優先言語（既定 `ja`。TTML字幕で言語選択に使います） |
+| `CaptionAudioMode` | 音声の標準選択。`main`（既定）／`sub`／`main-sub`。明示した場合のみ番組ごとに音声選択を適用します |
+| `AudioGuide` | 1で案内表示・字幕変化を音声読み上げ（既定0） |
+| `AccessibilityCaptionScale` | 字幕の拡大率％（既定100、50〜200） |
+| `AccessibilityHighContrast` | 1で字幕・案内表示を高コントラスト化（既定0） |
+| `SdttNotice` | 1（既定）で放送波ダウンロード通知（SDTT）受信時に通知表示（ダウンロードは実行しません。0で無効） |
 
 ### ハイブリッドキャストについて
 
@@ -174,8 +182,20 @@ HTML5アプリケーションからの視聴予約・録画予約（シリーズ
 | `GET /companion/reservations` | 視聴・録画予約の一覧（番組名が引ける場合は付与） |
 | `GET /companion/recordings` | 録画ファイル一覧・空き容量・削除候補（`RecordingDirectory` 設定時） |
 | `GET /companion/favorites` | TVTestのお気に入りチャンネル一覧 |
+| `GET /companion/recordings/thumbnail?name=ファイル名` | 録画と同名のサムネイル画像（`.thumb.jpg` 等。無ければ404） |
+| `POST /companion/reservations/timed` | 時刻指定予約の登録（番組に紐付かない視聴・録画予約） |
 
 番組情報と信号状態はプラグイン有効化中のタイマーで更新されるスナップショットです（映像解像度・音声情報・録画状態・EPG取得状況・字幕／音声ストリーム有無・局ロゴ利用可否も含みます）。EPGキャッシュは選局時と60秒ごとに更新します。番組情報には拡張テキスト・音声／映像構成・関連番組（イベントグループ）・無料／有料区分も含まれます。
+
+### 予約追随・時刻指定予約・字幕設定・更新通知
+
+- **予約の追随**: 既存の番組予約は、EPGで開始時刻・長さが変わった場合に追随します（`ReservationFollowChanges=0` で無効。延長の上限は元の長さ+2時間で、新しい予約を勝手に作ることはありません）。シリーズ予約と時刻指定予約は対象外です。
+- **時刻指定予約**: 番組に紐付かない予約を外部端末連携APIで登録できます。開始時刻になると選局し、録画指定では指定した長さだけ録画します。
+- **字幕言語・音声**: `CaptionLanguage` はTTML字幕の言語選択に使います。PES字幕の言語選択は描画側に口が無いため設定保持までです。`CaptionAudioMode` を明示すると、主／副／主+副の音声選択を番組ごとに適用します。
+- **外字**: 字幕表示では既知の番組記号・天気記号の外字をUnicode記号へ変換します。対応が確実な範囲のみで、変換できない文字はそのまま残ります。
+- **DRCS**: グリフキャッシュの保存基盤（保存先確保・「すべて削除」対象・ブラウザ側LRUキャッシュ）を用意しています。実グリフの供給経路は未接続です。
+- **更新通知**: SDTTセクションを受信したら通知を表示します。ダウンロードや更新の実行は行いません。
+- **音声ガイド**: `AudioGuide=1` で案内カードと字幕変化を読み上げます。字幕拡大と高コントラストも設定できます。
 
 ### BS4K
 
