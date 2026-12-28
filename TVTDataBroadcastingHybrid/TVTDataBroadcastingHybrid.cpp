@@ -46,6 +46,7 @@
 #define IDC_SHOW_VIEWING_HISTORY 1111
 #define IDC_SHOW_RESERVATIONS 1112
 #define IDC_SHOW_RECORDINGS 1113
+#define IDC_SHOW_CS_BOARD 1114
 // 番組表コマンド／メニュー用ID (プラグインコマンドIDとは別空間)
 #define ID_PROGRAMGUIDE_DATA_INFO 1
 #define ID_PROGRAMGUIDE_MENU_DATA_INFO 1
@@ -68,6 +69,7 @@ using namespace Microsoft::WRL;
 #define WM_APP_IRDID (WM_APP + 6)
 #define WM_APP_COMPANION (WM_APP + 7)
 #define WM_APP_SDTT (WM_APP + 8)
+#define WM_APP_NOTICE (WM_APP + 9)
 
 // サイドパネル向けメッセージ
 #define WM_APP_ON_PANEL_COLOR_CHANGE (WM_APP + 0)
@@ -648,6 +650,21 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     void ShowViewingHistoryList();
     void ShowReservationList();
     void ShowRecordingList();
+    // CSボード／受信機メッセージ／放送メール (お知らせ)。
+    // 本文はカード/CAS側で処理された結果を外部から受け取る前提で、
+    // TSのEMMセクション自体は解釈しない (鍵・復号には触れない)。
+    std::mutex noticesMutex;
+    nlohmann::json notices = nlohmann::json::array();
+    bool noticesLoaded = false;
+    nlohmann::json pendingNoticeOverlay;
+    void LoadNotices();
+    void SaveNotices();
+    nlohmann::json NoticesJson();
+    // 検証済みのお知らせを追加する。戻り値は追加できたか (重複はfalse)。
+    bool AddNotice(const nlohmann::json& notice, std::string& error);
+    int MarkNoticesRead(const nlohmann::json& ids);
+    void ShowCsBoard();
+    void ShowPendingNoticeOverlay();
     UINT programGuideMenuBase = 0;
     void QueueCompanionMessage(const nlohmann::json& message);
     void ProcessCompanionQueue();
@@ -1005,6 +1022,7 @@ bool CDataBroadcastingWV2::Initialize()
     m_pApp->RegisterCommand(IDC_SHOW_VIEWING_HISTORY, L"ShowViewingHistory", L"視聴履歴表示");
     m_pApp->RegisterCommand(IDC_SHOW_RESERVATIONS, L"ShowReservations", L"予約一覧表示");
     m_pApp->RegisterCommand(IDC_SHOW_RECORDINGS, L"ShowRecordings", L"録画一覧表示");
+    m_pApp->RegisterCommand(IDC_SHOW_CS_BOARD, L"ShowCsBoard", L"CSボード表示");
     // 番組表の番組に対するコマンド (ダブルクリックやキーに割り当て可能)。
     // 番組表でdボタンを押したときのデータ放送／案内表示に相当する入口。
     {
@@ -1148,6 +1166,11 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
         pThis->ShowInfoList("ソフトウェア更新情報",
             nlohmann::json::array({ "ソフトウェア更新情報 (SDTT) を受信しました。ダウンロードは実行しません。" }),
             15000);
+        break;
+    }
+    case WM_APP_NOTICE:
+    {
+        pThis->ShowPendingNoticeOverlay();
         break;
     }
     case WM_APP_RESIZE:
@@ -2767,6 +2790,9 @@ bool CDataBroadcastingWV2::OnCommand(int ID)
         case IDC_SHOW_RECORDINGS:
             this->ShowRecordingList();
             return true;
+        case IDC_SHOW_CS_BOARD:
+            this->ShowCsBoard();
+            return true;
         }
     }
     if (!this->webView)
@@ -3882,6 +3908,23 @@ bool CDataBroadcastingWV2::DeleteAllSavedData(std::wstring& report)
         }
     }
     addLine(L"視聴履歴を削除しました。");
+    // CSボード等のお知らせ
+    {
+        std::lock_guard<std::mutex> lock(this->noticesMutex);
+        this->notices = nlohmann::json::array();
+        this->noticesLoaded = true;
+        this->pendingNoticeOverlay = nlohmann::json();
+    }
+    {
+        std::error_code ec;
+        auto path = std::filesystem::path(this->baseDirectory) / L"notices.json";
+        if (std::filesystem::exists(path, ec) && !std::filesystem::remove(path, ec))
+        {
+            ok = false;
+            addLine(L"削除できませんでした: " + path.wstring());
+        }
+    }
+    addLine(L"CSボード等のお知らせを削除しました。");
     // DRCSキャッシュ (保存先のみ確保している段階でも削除対象に含める)
     {
         std::error_code ec;

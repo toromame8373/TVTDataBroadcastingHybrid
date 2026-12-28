@@ -4617,6 +4617,350 @@ void CDataBroadcastingWV2::ShowRecordingList()
     this->ShowInfoList("録画一覧", lines, 15000);
 }
 
+// ---------------------------------------------------------------
+// CSボード／受信機メッセージ／放送メール (お知らせ)。
+// 本文はカード/CAS側で処理された結果を外部 (companion API) から
+// 受け取る。TSのEMMセクション自体は解釈せず、鍵・復号には触れない。
+// ---------------------------------------------------------------
+namespace
+{
+bool NoticeKindValid(const std::string& kind)
+{
+    return kind == "cs-board" || kind == "receiver" || kind == "broadcast-mail";
+}
+
+const char* NoticeKindLabel(const std::string& kind)
+{
+    if (kind == "receiver") return "受信機メッセージ";
+    if (kind == "broadcast-mail") return "放送メール";
+    return "CSボード";
+}
+
+// 保存・投入の1件を検証して正規化する。不正ならfalse。
+bool NormalizeNoticeJson(const nlohmann::json& input, nlohmann::json& out, std::string& error)
+{
+    if (!input.is_object())
+    {
+        error = "notice must be an object";
+        return false;
+    }
+    auto kind = input.value("kind", std::string());
+    if (kind == "csboard" || kind == "cs") kind = "cs-board";
+    if (kind == "receiver-message") kind = "receiver";
+    if (kind == "mail") kind = "broadcast-mail";
+    if (!NoticeKindValid(kind))
+    {
+        error = "kind must be cs-board, receiver or broadcast-mail";
+        return false;
+    }
+    auto textField = [&input](const char* key, size_t limit) -> std::string {
+        if (!input.contains(key) || !input[key].is_string())
+        {
+            return std::string();
+        }
+        auto value = input[key].get<std::string>();
+        if (value.size() > limit)
+        {
+            value.resize(limit);
+        }
+        return value;
+    };
+    auto title = textField("title", 512);
+    auto body = textField("body", 8192);
+    if (title.empty() && body.empty())
+    {
+        error = "title or body is required";
+        return false;
+    }
+    long long received = UnixMillisNow();
+    if (input.contains("receivedAtUnixMillis") && input["receivedAtUnixMillis"].is_number_integer())
+    {
+        auto value = input["receivedAtUnixMillis"].get<long long>();
+        if (value > 0)
+        {
+            received = value;
+        }
+    }
+    auto id = textField("id", 256);
+    if (id.empty())
+    {
+        id = kind + ":" + std::to_string(received) + ":" + title + ":" + body;
+        if (id.size() > 512)
+        {
+            id.resize(512);
+        }
+    }
+    out = {
+        { "id", id },
+        { "kind", kind },
+        { "title", title.empty() ? std::string(NoticeKindLabel(kind)) : title },
+        { "body", body },
+        { "receivedAtUnixMillis", received },
+        { "read", input.value("read", false) },
+        { "displayMode", input.value("displayMode", std::string()) == "manual" ? "manual" : "auto" },
+    };
+    auto source = textField("source", 256);
+    if (!source.empty())
+    {
+        out["source"] = source;
+    }
+    return true;
+}
+} // namespace
+
+void CDataBroadcastingWV2::LoadNotices()
+{
+    std::lock_guard<std::mutex> lock(this->noticesMutex);
+    if (this->noticesLoaded)
+    {
+        return;
+    }
+    this->noticesLoaded = true;
+    nlohmann::json json;
+    bool existed = false;
+    if (!this->ReadJsonFileWithCorruptBackup(
+            std::filesystem::path(this->baseDirectory) / L"notices.json", json, existed)
+        || !json.is_array())
+    {
+        return;
+    }
+    this->notices = nlohmann::json::array();
+    for (auto&& item : json)
+    {
+        nlohmann::json notice;
+        std::string error;
+        if (NormalizeNoticeJson(item, notice, error) && this->notices.size() < 500)
+        {
+            bool duplicate = false;
+            for (auto&& old : this->notices)
+            {
+                if (old.value("id", std::string()) == notice.value("id", std::string()))
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate)
+            {
+                this->notices.push_back(notice);
+            }
+        }
+    }
+}
+
+void CDataBroadcastingWV2::SaveNotices()
+{
+    nlohmann::json snapshot;
+    {
+        std::lock_guard<std::mutex> lock(this->noticesMutex);
+        snapshot = this->notices;
+    }
+    this->WriteTextFileAtomically(
+        std::filesystem::path(this->baseDirectory) / L"notices.json", snapshot.dump());
+}
+
+nlohmann::json CDataBroadcastingWV2::NoticesJson()
+{
+    this->LoadNotices();
+    nlohmann::json list;
+    {
+        std::lock_guard<std::mutex> lock(this->noticesMutex);
+        list = this->notices;
+    }
+    std::sort(list.begin(), list.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+        return a.value("receivedAtUnixMillis", 0LL) > b.value("receivedAtUnixMillis", 0LL);
+    });
+    int unread = 0;
+    for (auto&& notice : list)
+    {
+        if (!notice.value("read", false))
+        {
+            unread++;
+        }
+    }
+    return {
+        { "type", "notices" },
+        { "enabled", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"CsBoardEnabled", L"1"), true) },
+        { "unreadCount", unread },
+        { "notices", list },
+    };
+}
+
+bool CDataBroadcastingWV2::AddNotice(const nlohmann::json& input, std::string& error)
+{
+    if (!BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"CsBoardEnabled", L"1"), true))
+    {
+        error = "CS board is disabled (CsBoardEnabled=0)";
+        return false;
+    }
+    nlohmann::json notice;
+    if (!NormalizeNoticeJson(input, notice, error))
+    {
+        return false;
+    }
+    this->LoadNotices();
+    bool added = false;
+    {
+        std::lock_guard<std::mutex> lock(this->noticesMutex);
+        bool duplicate = false;
+        for (auto&& old : this->notices)
+        {
+            if (old.value("id", std::string()) == notice.value("id", std::string()))
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate)
+        {
+            this->notices.push_back(notice);
+            added = true;
+            // 保持期限と件数上限で古いものから落とす
+            long long retentionDays = this->GetIniItem(L"CsBoardRetentionDays", 30);
+            long long limit = this->GetIniItem(L"CsBoardLimit", 100);
+            if (limit < 1) limit = 1;
+            if (limit > 500) limit = 500;
+            long long cutoff = retentionDays > 0
+                ? UnixMillisNow() - retentionDays * 24LL * 60 * 60 * 1000 : 0;
+            std::sort(this->notices.begin(), this->notices.end(),
+                [](const nlohmann::json& a, const nlohmann::json& b) {
+                    return a.value("receivedAtUnixMillis", 0LL)
+                        > b.value("receivedAtUnixMillis", 0LL);
+                });
+            nlohmann::json next = nlohmann::json::array();
+            for (auto&& item : this->notices)
+            {
+                if ((long long)next.size() >= limit)
+                {
+                    break;
+                }
+                if (cutoff > 0 && item.value("receivedAtUnixMillis", 0LL) < cutoff)
+                {
+                    continue;
+                }
+                next.push_back(item);
+            }
+            this->notices = next;
+        }
+    }
+    if (!added)
+    {
+        error = "duplicate";
+        return false;
+    }
+    this->SaveNotices();
+    // 自動表示: 全体設定と表示種別が許す場合だけUIスレッドへ回す
+    if (BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"CsBoardAutoDisplay", L"1"), true)
+        && notice.value("displayMode", std::string()) == "auto"
+        && !notice.value("read", false)
+        && this->hMessageWnd)
+    {
+        {
+            std::lock_guard<std::mutex> lock(this->noticesMutex);
+            this->pendingNoticeOverlay = notice;
+        }
+        PostMessageW(this->hMessageWnd, WM_APP_NOTICE, 0, 0);
+    }
+    return true;
+}
+
+int CDataBroadcastingWV2::MarkNoticesRead(const nlohmann::json& ids)
+{
+    this->LoadNotices();
+    int marked = 0;
+    {
+        std::lock_guard<std::mutex> lock(this->noticesMutex);
+        for (auto&& notice : this->notices)
+        {
+            if (notice.value("read", false))
+            {
+                continue;
+            }
+            bool target = !ids.is_array() || ids.empty();
+            if (!target)
+            {
+                for (auto&& id : ids)
+                {
+                    if (id.is_string()
+                        && id.get<std::string>() == notice.value("id", std::string()))
+                    {
+                        target = true;
+                        break;
+                    }
+                }
+            }
+            if (target)
+            {
+                notice["read"] = true;
+                marked++;
+            }
+        }
+    }
+    if (marked > 0)
+    {
+        this->SaveNotices();
+    }
+    return marked;
+}
+
+void CDataBroadcastingWV2::ShowCsBoard()
+{
+    auto data = this->NoticesJson();
+    nlohmann::json lines = nlohmann::json::array();
+    for (auto&& notice : data["notices"])
+    {
+        if (lines.size() >= 15)
+        {
+            break;
+        }
+        std::string line = notice.value("read", false) ? "" : "[未読] ";
+        line += "[" + std::string(NoticeKindLabel(notice.value("kind", std::string()))) + "] ";
+        line += notice.value("title", std::string());
+        auto body = notice.value("body", std::string());
+        if (!body.empty())
+        {
+            line += " - " + body.substr(0, 240);
+        }
+        lines.push_back(line);
+    }
+    if (lines.empty())
+    {
+        lines.push_back("お知らせはまだありません");
+    }
+    int timeoutMs = this->GetIniItem(L"CsBoardTimeoutMs", 15000);
+    if (timeoutMs < 1000) timeoutMs = 1000;
+    if (timeoutMs > 120000) timeoutMs = 120000;
+    this->ShowInfoList("CSボード", lines, timeoutMs);
+    // 一覧を開いたら既読にする (未読印は今回の表示に残る)
+    this->MarkNoticesRead(nlohmann::json::array());
+}
+
+void CDataBroadcastingWV2::ShowPendingNoticeOverlay()
+{
+    nlohmann::json notice;
+    {
+        std::lock_guard<std::mutex> lock(this->noticesMutex);
+        notice = this->pendingNoticeOverlay;
+        this->pendingNoticeOverlay = nlohmann::json();
+    }
+    if (!notice.is_object())
+    {
+        return;
+    }
+    nlohmann::json lines = nlohmann::json::array();
+    lines.push_back(notice.value("title", std::string()));
+    auto body = notice.value("body", std::string());
+    if (!body.empty())
+    {
+        lines.push_back(body.substr(0, 480));
+    }
+    int timeoutMs = this->GetIniItem(L"CsBoardTimeoutMs", 15000);
+    if (timeoutMs < 1000) timeoutMs = 1000;
+    if (timeoutMs > 120000) timeoutMs = 120000;
+    this->ShowInfoList(
+        NoticeKindLabel(notice.value("kind", std::string())), lines, timeoutMs);
+}
+
 bool CDataBroadcastingWV2::OnProgramGuideCommand(
     UINT Command, const TVTest::ProgramGuideCommandParam* pParam)
 {
@@ -5199,6 +5543,50 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         catch (const std::exception& e)
         {
             sendJsonStatus("400 Bad Request", { { "ok", false }, { "error", e.what() } });
+        }
+        catch (...)
+        {
+            sendJsonStatus("400 Bad Request", { { "ok", false }, { "error", "invalid request" } });
+        }
+    }
+    else if (method == "GET" && path == "/companion/notices")
+    {
+        sendJson(this->NoticesJson());
+    }
+    else if (method == "POST" && path == "/companion/notices")
+    {
+        // CSボード等のお知らせ投入口。本文はカード/CAS側で処理された
+        // 結果を受け取る前提で、ここでは検証・保持・表示だけを行う。
+        try
+        {
+            auto requestJson = nlohmann::json::parse(body);
+            std::string error;
+            if (this->AddNotice(requestJson, error))
+            {
+                sendJsonStatus("201 Created", { { "ok", true }, { "unreadCount", this->NoticesJson().value("unreadCount", 0) } });
+            }
+            else if (error == "duplicate")
+            {
+                sendJson({ { "ok", true }, { "duplicate", true } });
+            }
+            else
+            {
+                sendJsonStatus("400 Bad Request", { { "ok", false }, { "error", error } });
+            }
+        }
+        catch (...)
+        {
+            sendJsonStatus("400 Bad Request", { { "ok", false }, { "error", "invalid request" } });
+        }
+    }
+    else if (method == "POST" && path == "/companion/notices/read")
+    {
+        try
+        {
+            auto requestJson = body.empty() ? nlohmann::json::object() : nlohmann::json::parse(body);
+            auto ids = requestJson.value("ids", nlohmann::json::array());
+            int marked = this->MarkNoticesRead(ids.is_array() ? ids : nlohmann::json::array());
+            sendJson({ { "ok", true }, { "markedRead", marked } });
         }
         catch (...)
         {
