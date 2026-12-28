@@ -41,6 +41,8 @@ import {
     autoRecordCandidates,
     recordingCleanupCandidates,
     sortRecordings,
+    buildEpgUserAgent,
+    formatMakerId,
 } from "../src/receiver_features.ts";
 
 const defaults = { originalNetworkId: 0x7fe0, transportStreamId: 0x7fe0, serviceId: 0x0400, eventId: null, seriesId: null };
@@ -358,4 +360,24 @@ test("pair font mode shares the round file for bold round only", () => {
     assert.match(css, /data-font="bold-round"/);
     // splitは従来どおり太丸専用ファイルを参照する
     assert.match(html5FontCss("split", "dist/"), /local-bold-round\.ttf/);
+});
+
+test("epg user agent prefers override and zero-pads the maker id", () => {
+    assert.equal(
+        buildEpgUserAgent({ makerId: 123, modelName: "Model X", browserVersion: "2.3.4" }),
+        "Model X EPG/1.0 (4K,4K;000123;Model X;0001;0001;) TVTDataBroadcastingHybrid/2.3.4",
+    );
+    assert.equal(
+        buildEpgUserAgent({ makerId: "42", modelName: "M", browserVersion: "1" }),
+        "M EPG/1.0 (4K,4K;000042;M;0001;0001;) TVTDataBroadcastingHybrid/1",
+    );
+    assert.equal(
+        buildEpgUserAgent({ makerId: 1, modelName: "M", override: " Custom UA/1.0 " }),
+        "Custom UA/1.0",
+    );
+    // 空の上書きは無視し、改行はヘッダへ混入させない
+    assert.match(buildEpgUserAgent({ override: "  " }), /EPG\/1\.0/);
+    assert.doesNotMatch(buildEpgUserAgent({ modelName: "A\r\nB;C" }), /[\r\n;]C/);
+    assert.equal(formatMakerId(0), "000000");
+    assert.equal(formatMakerId("1234567"), "1234567");
 });

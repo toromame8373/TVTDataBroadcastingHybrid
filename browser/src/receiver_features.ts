@@ -1152,3 +1152,50 @@ export function sortRecordings(
             return list.sort((a, b) => b.modifiedMs - a.modifiedMs);
     }
 }
+
+// ---------------------------------------------------------------
+// EPG取得用のUser-Agent組み立て。
+// 上書き指定があればそれを優先し、無ければ受信機情報から組み立てる。
+// ブラウザのfetchではUser-Agentヘッダを設定できないため、実際に
+// 送るかどうかはネイティブ側の取得経路に委ねる。
+// ---------------------------------------------------------------
+export type EpgUserAgentInput = {
+    makerId?: unknown,
+    modelName?: unknown,
+    browserVersion?: unknown,
+    override?: unknown,
+};
+
+function uaToken(value: unknown, fallback: string): string {
+    if (typeof value !== "string" && typeof value !== "number") {
+        return fallback;
+    }
+    // ヘッダ注入や区切り文字の混入を防ぐ
+    const text = String(value).replace(/[\r\n;()]/g, " ").replace(/\s+/g, " ").trim();
+    return text === "" ? fallback : text;
+}
+
+export function formatMakerId(value: unknown): string {
+    const text = uaToken(value, "0");
+    if (/^\d+$/.test(text)) {
+        return text.padStart(6, "0");
+    }
+    // 16進表記らしいものは10進の6桁へ寄せる
+    if (/^0x[0-9a-f]+$/i.test(text)) {
+        return String(Number.parseInt(text, 16)).padStart(6, "0");
+    }
+    return text;
+}
+
+export function buildEpgUserAgent(input: EpgUserAgentInput = {}): string {
+    if (typeof input.override === "string") {
+        const override = input.override.replace(/[\r\n]+/g, " ").trim();
+        if (override !== "") {
+            return override;
+        }
+    }
+    const model = uaToken(input.modelName, "Unknown");
+    const maker = formatMakerId(input.makerId);
+    const version = uaToken(input.browserVersion, "1.0.0").replace(/\s+/g, "");
+    return `${model} EPG/1.0 (4K,4K;${maker};${model};0001;0001;) TVTDataBroadcastingHybrid/${version}`;
+}
