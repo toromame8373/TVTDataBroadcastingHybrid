@@ -274,12 +274,17 @@ export function parseCompanionMessage(value: unknown): CompanionMessage | null {
 }
 
 // フォント割り当てモード
-// split: 丸ゴシック系と角ゴシック系を使い分ける (既定)
+// split: 丸ゴシック系と角ゴシック系を使い分け、太丸は専用ファイルを使う (既定)
 // shared: 丸ゴシック系の1書体を共通で使う (太字のウェイトは保持する)
-export type FontAssignmentMode = "split" | "shared";
+// pair: 角は別ファイル、丸と太丸は丸ファイル共用 (太丸は丸の太字として合成する)
+export type FontAssignmentMode = "split" | "shared" | "pair";
 
 export function resolveFontAssignmentMode(value: unknown): FontAssignmentMode {
-    return typeof value === "string" && value.trim().toLowerCase() === "shared" ? "shared" : "split";
+    if (typeof value !== "string") {
+        return "split";
+    }
+    const mode = value.trim().toLowerCase();
+    return mode === "shared" || mode === "pair" ? mode : "split";
 }
 
 // ローカルフォント: resources/dist/ に決まった名前で置いたTTFを優先して使う。
@@ -313,7 +318,10 @@ function fontFaceSource(localFile: string, fallbackFile: string, localNames: str
 // BMLブラウザへ渡すフォントsource。BML文書側の基準パスは既定で ../dist/
 export function bmlFontSources(mode: FontAssignmentMode, basePath = "../dist/") {
     const roundGothic = fontFaceSource(localFontFiles.round, fallbackFontFiles.round, roundLocalNames, basePath);
-    const boldRoundGothic = fontFaceSource(localFontFiles.boldRound, fallbackFontFiles.boldRound, roundLocalNames, basePath);
+    // pairでは太丸も丸ファイル共用。同じsource文字列をそのまま渡す。
+    const boldRoundGothic = mode === "pair"
+        ? roundGothic
+        : fontFaceSource(localFontFiles.boldRound, fallbackFontFiles.boldRound, roundLocalNames, basePath);
     const squareGothic = mode === "shared"
         ? roundGothic
         : fontFaceSource(localFontFiles.square, fallbackFontFiles.square, squareLocalNames, basePath);
@@ -321,13 +329,17 @@ export function bmlFontSources(mode: FontAssignmentMode, basePath = "../dist/") 
 }
 
 // 字幕等、メインドキュメント側で使う@font-face定義。基準パスは既定で dist/
-export function localFontFaceCss(basePath = "dist/"): string {
+// pairでは太丸 (丸の700) も丸ファイル共用にし、太丸専用ファイルは参照しない。
+export function localFontFaceCss(basePath = "dist/", mode: FontAssignmentMode = "split"): string {
     const face = (family: string, weight: number, localFile: string, fallbackFile: string, localNames: string[]) =>
         `@font-face { font-family: '${family}'; font-weight: ${weight}; font-style: normal; font-display: swap; src: ${fontFaceSource(localFile, fallbackFile, localNames, basePath)}; }`;
+    const boldRoundFace = mode === "pair"
+        ? face(localFontFamilies.round, 700, localFontFiles.round, fallbackFontFiles.round, roundLocalNames)
+        : face(localFontFamilies.round, 700, localFontFiles.boldRound, fallbackFontFiles.boldRound, roundLocalNames);
     return [
         face(localFontFamilies.square, 400, localFontFiles.square, fallbackFontFiles.square, squareLocalNames),
         face(localFontFamilies.round, 400, localFontFiles.round, fallbackFontFiles.round, roundLocalNames),
-        face(localFontFamilies.round, 700, localFontFiles.boldRound, fallbackFontFiles.boldRound, roundLocalNames),
+        boldRoundFace,
     ].join("\n");
 }
 
@@ -343,6 +355,16 @@ export const fontStacks = {
 } as const;
 
 export function fontStacksForMode(mode: FontAssignmentMode) {
+    if (mode === "pair") {
+        // 角は別、丸と太丸は同じ丸stack (太さはfont-weightで分ける)
+        return {
+            roundGothic: roundGothicStack,
+            boldRoundGothic: roundGothicStack,
+            squareGothic: squareGothicStack,
+            serif: roundGothicStack,
+            monospace: fontStacks.monospace,
+        } as const;
+    }
     if (mode === "shared") {
         return {
             roundGothic: roundGothicStack,
@@ -521,10 +543,11 @@ export function ttmlCueAt(cues: TtmlCue[], timeMs: number): TtmlCue | null {
 export function html5FontCss(mode: FontAssignmentMode, basePath: string): string {
     const stacks = fontStacksForMode(mode);
     return [
-        localFontFaceCss(basePath),
-        `:root { --arib-font-round: ${stacks.roundGothic}; --arib-font-square: ${stacks.squareGothic}; }`,
+        localFontFaceCss(basePath, mode),
+        `:root { --arib-font-round: ${stacks.roundGothic}; --arib-font-square: ${stacks.squareGothic}; --arib-font-bold-round: ${stacks.boldRoundGothic}; }`,
         `body { font-family: ${stacks.squareGothic}; }`,
         `.arib-round, [data-font="round"] { font-family: ${stacks.roundGothic}; }`,
+        `.arib-bold-round, [data-font="bold-round"] { font-family: ${stacks.boldRoundGothic}; font-weight: 700; }`,
         `.arib-square, [data-font="square"] { font-family: ${stacks.squareGothic}; }`,
         `.arib-serif, [data-font="serif"] { font-family: ${stacks.serif}; }`,
         `.arib-monospace, [data-font="monospace"] { font-family: ${stacks.monospace}; }`,

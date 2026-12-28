@@ -337,3 +337,25 @@ test("recording cleanup candidates are oldest first and skip pinned", () => {
     assert.deepEqual(sortRecordings(recordings).map((r) => r.fileName),
         ["new.ts", "mid.ts", "old.ts", "keep.ts"]);
 });
+
+test("pair font mode shares the round file for bold round only", () => {
+    assert.equal(resolveFontAssignmentMode("pair"), "pair");
+    assert.equal(resolveFontAssignmentMode(" Pair "), "pair");
+    assert.equal(resolveFontAssignmentMode("pairs"), "split");
+    const pair = bmlFontSources("pair");
+    assert.equal(pair.boldRoundGothic, pair.roundGothic);
+    assert.notEqual(pair.squareGothic, pair.roundGothic);
+    assert.match(pair.squareGothic, /local-square\.ttf/);
+    assert.doesNotMatch(pair.boldRoundGothic, /local-bold-round\.ttf/);
+    const stacks = fontStacksForMode("pair");
+    assert.equal(stacks.boldRoundGothic, stacks.roundGothic);
+    assert.notEqual(stacks.squareGothic, stacks.roundGothic);
+    const css = html5FontCss("pair", "https://example.invalid/dist/");
+    assert.match(css, /local-square\.ttf/);
+    assert.match(css, /local-round\.ttf/);
+    assert.doesNotMatch(css, /local-bold-round\.ttf/);
+    assert.doesNotMatch(css, /KosugiMaru-Bold\.woff2/);
+    assert.match(css, /data-font="bold-round"/);
+    // splitは従来どおり太丸専用ファイルを参照する
+    assert.match(html5FontCss("split", "dist/"), /local-bold-round\.ttf/);
+});
