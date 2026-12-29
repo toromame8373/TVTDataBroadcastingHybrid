@@ -811,6 +811,26 @@ void LogCaughtUnknownException(TVTest::CTVTestApp* app, const wchar_t* where)
     app->AddLog(message.c_str(), TVTest::LOG_TYPE_ERROR);
 }
 
+// 初期化・初期送信の1ステップだけを例外分離する。1つ失敗しても
+// 後段の必須処理 (webViewLoaded設定やproxySession生成など) を
+// 飛ばさないためのもの。失敗はTVTestログに残して続行する。
+template <typename F>
+void RunGuarded(TVTest::CTVTestApp* app, const wchar_t* where, F&& func)
+{
+    try
+    {
+        func();
+    }
+    catch (const std::exception& e)
+    {
+        LogCaughtException(app, where, e);
+    }
+    catch (...)
+    {
+        LogCaughtUnknownException(app, where);
+    }
+}
+
 bool CDataBroadcastingWV2::GetPluginInfo(TVTest::PluginInfo* pInfo)
 {
     pInfo->Type = TVTest::PLUGIN_TYPE_NORMAL;
@@ -942,18 +962,22 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
             TVTest::ElementaryStreamInfoList audioESList = {};
             if (this->m_pApp->GetElementaryStreamInfoList(&videoESList, TVTest::ES_MEDIA_VIDEO, serviceInfo.serviceInfo.ServiceID))
             {
-                for (auto i = 0; i < videoESList.ESCount; i++)
-                {
-                    pesPIDList.insert(videoESList.ESList[i].PID);
-                }
+                RunGuarded(this->m_pApp, L"OnServiceUpdate/VideoESList", [this, &videoESList, &pesPIDList]() {
+                    for (auto i = 0; videoESList.ESList && i < videoESList.ESCount; i++)
+                    {
+                        pesPIDList.insert(videoESList.ESList[i].PID);
+                    }
+                });
                 this->m_pApp->MemoryFree(videoESList.ESList);
             }
             if (this->m_pApp->GetElementaryStreamInfoList(&audioESList, TVTest::ES_MEDIA_AUDIO, serviceInfo.serviceInfo.ServiceID))
             {
-                for (auto i = 0; i < audioESList.ESCount; i++)
-                {
-                    pesPIDList.insert(audioESList.ESList[i].PID);
-                }
+                RunGuarded(this->m_pApp, L"OnServiceUpdate/AudioESList", [this, &audioESList, &pesPIDList]() {
+                    for (auto i = 0; audioESList.ESList && i < audioESList.ESCount; i++)
+                    {
+                        pesPIDList.insert(audioESList.ESList[i].PID);
+                    }
+                });
                 this->m_pApp->MemoryFree(audioESList.ESList);
             }
             pesPIDList.insert(serviceInfo.serviceInfo.VideoPID);
@@ -973,7 +997,10 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
         this->packetQueue.clear();
         // サービスが変われば手動終了の抑止は解除し、旧サービスの
         // 生成中コールバックは世代トークンで無効化する。
-        this->ClearHtml5AutoStartSuppression();
+        // 付随処理は個別分離し、どれが失敗しても後段のTune()を止めない。
+        RunGuarded(this->m_pApp, L"OnServiceUpdate/ClearHtml5AutoStartSuppression", [this]() {
+            this->ClearHtml5AutoStartSuppression();
+        });
         this->BumpHtml5Generation();
         if (this->html5Creating)
         {
@@ -982,17 +1009,27 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
         if (this->html5Active)
         {
             // service_bound_flag: サービスの切り替えでアプリケーションは終了する
-            this->StopHtml5(false);
+            RunGuarded(this->m_pApp, L"OnServiceUpdate/StopHtml5", [this]() {
+                this->StopHtml5(false);
+            });
         }
         // 視聴履歴へ記録し、設定されていれば選局バナーを出す
-        this->RecordViewingHistory();
-        this->RefreshReceiverSnapshot(true);
-        if (this->GetIniItem(L"ChannelBanner", 0))
-        {
-            this->ShowChannelBanner();
-        }
+        RunGuarded(this->m_pApp, L"OnServiceUpdate/RecordViewingHistory", [this]() {
+            this->RecordViewingHistory();
+        });
+        RunGuarded(this->m_pApp, L"OnServiceUpdate/RefreshReceiverSnapshot", [this]() {
+            this->RefreshReceiverSnapshot(true);
+        });
+        RunGuarded(this->m_pApp, L"OnServiceUpdate/ShowChannelBanner", [this]() {
+            if (this->GetIniItem(L"ChannelBanner", 0))
+            {
+                this->ShowChannelBanner();
+            }
+        });
     }
-    Tune();
+    RunGuarded(this->m_pApp, L"OnServiceUpdate/Tune", [this]() {
+        Tune();
+    });
     return true;
     }
     catch (const std::exception& e)
@@ -1239,12 +1276,14 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
                     pThis->ResizeVideoWindow();
                 }
             }
-            pThis->sdttNoticeEnabled = BroadcastSettings::ParseBroadcastBool(
-                pThis->GetIniItem(L"SdttNotice", L"1"), true);
-            pThis->CheckDB4K();
-            pThis->CheckReservations();
-            pThis->ApplyCaptionAudioMode();
-            pThis->RefreshReceiverSnapshot(false);
+            RunGuarded(pThis->m_pApp, L"WM_TIMER/SdttNotice", [pThis]() {
+                pThis->sdttNoticeEnabled = BroadcastSettings::ParseBroadcastBool(
+                    pThis->GetIniItem(L"SdttNotice", L"1"), true);
+            });
+            RunGuarded(pThis->m_pApp, L"WM_TIMER/CheckDB4K", [pThis]() { pThis->CheckDB4K(); });
+            RunGuarded(pThis->m_pApp, L"WM_TIMER/CheckReservations", [pThis]() { pThis->CheckReservations(); });
+            RunGuarded(pThis->m_pApp, L"WM_TIMER/ApplyCaptionAudioMode", [pThis]() { pThis->ApplyCaptionAudioMode(); });
+            RunGuarded(pThis->m_pApp, L"WM_TIMER/RefreshReceiverSnapshot", [pThis]() { pThis->RefreshReceiverSnapshot(false); });
             break;
         }
         }
@@ -1261,37 +1300,40 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
     }
     case WM_APP_DB4K:
     {
-        pThis->CheckDB4K();
+        RunGuarded(pThis->m_pApp, L"WM_APP_DB4K/CheckDB4K", [pThis]() { pThis->CheckDB4K(); });
         break;
     }
     case WM_APP_IRDID:
     {
         // 別スレッドでのカードID読み取り完了。WebViewへ反映する
-        pThis->PostIRDID();
+        RunGuarded(pThis->m_pApp, L"WM_APP_IRDID/PostIRDID", [pThis]() { pThis->PostIRDID(); });
         break;
     }
     case WM_APP_COMPANION:
     {
-        pThis->ProcessCompanionQueue();
+        RunGuarded(pThis->m_pApp, L"WM_APP_COMPANION/ProcessCompanionQueue", [pThis]() { pThis->ProcessCompanionQueue(); });
         break;
     }
     case WM_APP_SDTT:
     {
         // SDTT受信の通知のみ。ダウンロード実行や書き換えはしない。
-        pThis->m_pApp->AddLog(L"ソフトウェア更新情報 (SDTT) を受信しました。ダウンロードは実行しません。",
-            TVTest::LOG_TYPE_INFORMATION);
-        pThis->ShowInfoList("ソフトウェア更新情報",
-            nlohmann::json::array({ "ソフトウェア更新情報 (SDTT) を受信しました。ダウンロードは実行しません。" }),
-            15000);
+        RunGuarded(pThis->m_pApp, L"WM_APP_SDTT", [pThis]() {
+            pThis->m_pApp->AddLog(L"ソフトウェア更新情報 (SDTT) を受信しました。ダウンロードは実行しません。",
+                TVTest::LOG_TYPE_INFORMATION);
+            pThis->ShowInfoList("ソフトウェア更新情報",
+                nlohmann::json::array({ "ソフトウェア更新情報 (SDTT) を受信しました。ダウンロードは実行しません。" }),
+                15000);
+        });
         break;
     }
     case WM_APP_NOTICE:
     {
-        pThis->ShowPendingNoticeOverlay();
+        RunGuarded(pThis->m_pApp, L"WM_APP_NOTICE/ShowPendingNoticeOverlay", [pThis]() { pThis->ShowPendingNoticeOverlay(); });
         break;
     }
     case WM_APP_RESIZE:
     {
+        RunGuarded(pThis->m_pApp, L"WM_APP_RESIZE", [pThis, lParam]() {
         if (pThis->webViewController && !pThis->oneSegWindowIsShown)
         {
 #if 0
@@ -1315,14 +1357,16 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
                 }
             }
         }
+        });
         break;
     }
     case WM_APP_PACKET:
     {
+        RunGuarded(pThis->m_pApp, L"WM_APP_PACKET", [pThis, lParam]() {
         if (!pThis->webView || !pThis->webViewLoaded)
         {
             // キューを消費しない
-            break;
+            return;
         }
         // スレッドが失速して回復したときなどに応答を維持するためメッセージごとの処理数を制限
         for (int popCount = 0; popCount < 5; popCount++)
@@ -1364,27 +1408,31 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
                 auto hr = pThis->webView->PostWebMessageAsJson(buf);
             }
         }
+        });
         break;
     }
     case WM_APP_RESPONSE:
     {
+        RunGuarded(pThis->m_pApp, L"WM_APP_RESPONSE", [pThis, lParam]() {
         auto response = std::unique_ptr<DeferralResponse>((DeferralResponse*)lParam);
-        if (!pThis->webView || !response->deferral)
+        try
         {
-            break;
+        if (!pThis->webView || !response || !response->deferral || !response->args)
+        {
+            return;
         }
         auto webView2 = pThis->webView.try_query<ICoreWebView2_2>();
         if (!webView2)
         {
             response->deferral->Complete();
-            break;
+            return;
         }
         wil::com_ptr<ICoreWebView2Environment> env;
         auto hr = webView2->get_Environment(env.put());
         if (FAILED(hr))
         {
             response->deferral->Complete();
-            break;
+            return;
         }
         wil::com_ptr<ICoreWebView2WebResourceResponse> webResponse;
         wil::com_ptr<IStream> stm;
@@ -1392,7 +1440,7 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
         if (!hGlobal)
         {
             response->deferral->Complete();
-            break;
+            return;
         }
         auto mem = GlobalLock(hGlobal);
         memcpy(mem, response->content.data(), response->content.size());
@@ -1400,7 +1448,7 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
         if (FAILED(CreateStreamOnHGlobal(hGlobal, TRUE, stm.put())))
         {
             response->deferral->Complete();
-            break;
+            return;
         }
         std::wistringstream iss(response->headers);
         std::wostringstream replacedHeader;
@@ -1420,22 +1468,34 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
         if (FAILED(hr))
         {
             response->deferral->Complete();
-            break;
+            return;
         }
         wil::com_ptr<ICoreWebView2HttpResponseHeaders> responseHeaders;
         hr = webResponse->get_Headers(responseHeaders.put());
         if (FAILED(hr))
         {
             response->deferral->Complete();
-            break;
+            return;
         }
         responseHeaders->AppendHeader(L"Access-Control-Allow-Origin", L"https://tvtdatabroadcastinghybrid.invalid");
         response->args->put_Response(webResponse.get());
         response->deferral->Complete();
+        }
+        catch (...)
+        {
+            // 例外時もdeferralを完了させ、WebView側を待ち状態に残さない
+            if (response && response->deferral)
+            {
+                response->deferral->Complete();
+            }
+            throw;
+        }
+        });
         break;
     }
     case WM_APP_INPUT:
     {
+        RunGuarded(pThis->m_pApp, L"WM_APP_INPUT", [pThis, lParam]() {
         TVTest::ShowDialogInfo Info = {};
         Info.Size = sizeof(Info);
 
@@ -1471,10 +1531,13 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
             }
             ShowWindow(hWnd, SW_SHOW);
         }
+        });
         break;
     }
     case WM_APP_ENABLE_PLUGIN:
-        pThis->m_pApp->EnablePlugin(true);
+        RunGuarded(pThis->m_pApp, L"WM_APP_ENABLE_PLUGIN", [pThis]() {
+            pThis->m_pApp->EnablePlugin(true);
+        });
         return 0;
     }
     return DefWindowProcW(hWnd, uMsg, wParam, lParam);
@@ -2113,26 +2176,46 @@ void CDataBroadcastingWV2::InitWebView2()
                 [this](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
                 try
                 {
-                if (!this->webViewLoaded && this->webViewController)
-                {
-                    // 動画ウィンドウといい感じに合成させるために必要 (Windows 8以降じゃないと動かないはず)
-                    SetWindowLongW(this->hWebViewWnd, GWL_EXSTYLE, GetWindowLongW(this->hWebViewWnd, GWL_EXSTYLE) | WS_EX_LAYERED | WS_EX_TRANSPARENT);
-                    this->webViewController->put_IsVisible(true);
-                }
-                this->UpdateCaptionState(false);
-                this->UpdateVolume();
+                RunGuarded(this->m_pApp, L"NavigationCompleted/ShowWebView", [this]() {
+                    if (!this->webViewLoaded && this->webViewController)
+                    {
+                        // 動画ウィンドウといい感じに合成させるために必要 (Windows 8以降じゃないと動かないはず)
+                        SetWindowLongW(this->hWebViewWnd, GWL_EXSTYLE, GetWindowLongW(this->hWebViewWnd, GWL_EXSTYLE) | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+                        this->webViewController->put_IsVisible(true);
+                    }
+                });
+                // 初期送信のどれかで例外が出てもパケット配送を止めないよう、
+                // 可視化直後に読み込み完了として扱う。WM_APP_PACKETは
+                // webViewLoadedがfalseの間パケットを捨てるため、ここが
+                // 最後にあると初期送信の失敗がBML無反応に直結する。
+                this->webViewLoaded = true;
+                RunGuarded(this->m_pApp, L"NavigationCompleted/UpdateCaptionState", [this]() {
+                    this->UpdateCaptionState(false);
+                });
+                RunGuarded(this->m_pApp, L"NavigationCompleted/UpdateVolume", [this]() {
+                    this->UpdateVolume();
+                });
                 if (this->proxySession)
                 {
-                    this->UpdateNetworkState();
+                    RunGuarded(this->m_pApp, L"NavigationCompleted/UpdateNetworkState", [this]() {
+                        this->UpdateNetworkState();
+                    });
                 }
-                this->UpdateAudioStream();
-                this->SendIRDID();
-                this->SendHtml5Config();
-                this->webViewLoaded = true;
-                if (this->oneSegWindowIsShown && this->webView)
-                {
-                    this->webView->PostWebMessageAsJson(LR"({"type":"launchOneSeg"})");
-                }
+                RunGuarded(this->m_pApp, L"NavigationCompleted/UpdateAudioStream", [this]() {
+                    this->UpdateAudioStream();
+                });
+                RunGuarded(this->m_pApp, L"NavigationCompleted/SendIRDID", [this]() {
+                    this->SendIRDID();
+                });
+                RunGuarded(this->m_pApp, L"NavigationCompleted/SendHtml5Config", [this]() {
+                    this->SendHtml5Config();
+                });
+                RunGuarded(this->m_pApp, L"NavigationCompleted/LaunchOneSeg", [this]() {
+                    if (this->oneSegWindowIsShown && this->webView)
+                    {
+                        this->webView->PostWebMessageAsJson(LR"({"type":"launchOneSeg"})");
+                    }
+                });
                 }
                 catch (const std::exception& e)
                 {
@@ -2327,115 +2410,157 @@ void CDataBroadcastingWV2::ResizeVideoWindow()
 
 void CDataBroadcastingWV2::Disable(bool finalize)
 {
+    // 後始末は段階ごとに例外分離する。途中の1つが失敗しても
+    // StreamCallback解除・ウィンドウ破棄・proxySession解放など
+    // 後段を必ず実行する。
+    auto guarded = [this](const wchar_t* where, auto&& func) {
+        RunGuarded(this->m_pApp, where, func);
+    };
     // 生成中・遷移中のHTML5コールバックを世代トークンで無効化する。
     this->BumpHtml5Generation();
     this->html5StopRequested = true;
-    this->StopCompanion();
+    guarded(L"Disable/StopCompanion", [this]() { this->StopCompanion(); });
     this->cardIdPolling = false;
     // カードID読み取りスレッドを終了させる (hMessageWnd破棄より前)
-    if (this->cardIdThread.joinable())
-    {
-        this->cardIdThread.join();
-    }
-    if (this->edcbDispatchThread.joinable())
-    {
-        this->edcbDispatchThread.join();
-    }
-    {
+    guarded(L"Disable/JoinCardIdThread", [this]() {
+        if (this->cardIdThread.joinable())
+        {
+            this->cardIdThread.join();
+        }
+    });
+    guarded(L"Disable/JoinEdcbDispatchThread", [this]() {
+        if (this->edcbDispatchThread.joinable())
+        {
+            this->edcbDispatchThread.join();
+        }
+    });
+    guarded(L"Disable/CardIdStartedReset", [this]() {
         std::lock_guard<std::mutex> lock(this->cardIdMutex);
         if (this->cardId.empty())
         {
             // 読み取れなかった場合は次回の有効化で再試行する
             this->cardIdStarted = false;
         }
-    }
-    this->RestoreMainAudio();
-    this->RestoreVideoWindow();
-    m_pApp->SetStreamCallback(TVTest::STREAM_CALLBACK_REMOVE, StreamCallback, this);
-    if (!finalize)
-    {
-        m_pApp->SetWindowMessageCallback(nullptr, this);
-    }
+    });
+    guarded(L"Disable/RestoreMainAudio", [this]() { this->RestoreMainAudio(); });
+    guarded(L"Disable/RestoreVideoWindow", [this]() { this->RestoreVideoWindow(); });
+    guarded(L"Disable/RemoveStreamCallback", [this, finalize]() {
+        if (this->m_pApp)
+        {
+            m_pApp->SetStreamCallback(TVTest::STREAM_CALLBACK_REMOVE, StreamCallback, this);
+            if (!finalize)
+            {
+                m_pApp->SetWindowMessageCallback(nullptr, this);
+            }
+        }
+    });
     this->oneSegWindow = nullptr;
-    if (this->hRemoteWnd)
-    {
-        auto hWnd = this->hRemoteWnd;
-        this->hRemoteWnd = nullptr;
-        DestroyWindow(hWnd);
-    }
-    if (this->html5Controller)
-    {
-        this->html5WebView->Stop();
-        this->html5WebView.reset();
-        this->html5Controller->Close();
-        this->html5Controller.reset();
-    }
+    guarded(L"Disable/DestroyRemoteWindow", [this]() {
+        if (this->hRemoteWnd)
+        {
+            auto hWnd = this->hRemoteWnd;
+            this->hRemoteWnd = nullptr;
+            DestroyWindow(hWnd);
+        }
+    });
+    guarded(L"Disable/CloseHtml5WebView", [this]() {
+        if (this->html5WebView)
+        {
+            this->html5WebView->Stop();
+            this->html5WebView.reset();
+        }
+        if (this->html5Controller)
+        {
+            this->html5Controller->Close();
+            this->html5Controller.reset();
+        }
+    });
+    // 例外で閉じ切れなかった場合も参照は残さない (次回有効化で再生成する)
+    this->html5WebView.reset();
+    this->html5Controller.reset();
     this->hHtml5WebViewWnd = nullptr;
     this->html5Active = false;
     this->html5Creating = false;
     this->html5Layered = false;
-    if (this->webViewController)
-    {
-        this->webView->Stop();
-        this->webView.reset();
-        this->webViewController->Close();
-        this->webViewController.reset();
-    }
+    guarded(L"Disable/CloseWebView", [this]() {
+        if (this->webView)
+        {
+            this->webView->Stop();
+            this->webView.reset();
+        }
+        if (this->webViewController)
+        {
+            this->webViewController->Close();
+            this->webViewController.reset();
+        }
+    });
+    this->webView.reset();
+    this->webViewController.reset();
+    guarded(L"Disable/ResetWebViewEnvironment", [this]() {
+        this->webViewEnvironment.reset();
+    });
     this->webViewEnvironment.reset();
     this->webViewLoaded = false;
-    if (this->pendingWebView2ProfileDelete)
-    {
-        // 「すべて削除」で予約されたWebView2プロファイル削除。
-        // コントローラ・環境を閉じた後でなければ削除できない。
-        this->pendingWebView2ProfileDelete = false;
-        std::error_code ec;
-        auto removed = std::filesystem::remove_all(this->webView2DataDirectory, ec);
-        if (ec)
+    guarded(L"Disable/DeleteWebView2Profile", [this]() {
+        if (this->pendingWebView2ProfileDelete)
         {
-            this->m_pApp->AddLog((L"WebView2プロファイルを削除できませんでした: " + this->webView2DataDirectory).c_str(), TVTest::LOG_TYPE_WARNING);
-        }
-        else
-        {
-            this->m_pApp->AddLog((L"WebView2プロファイルを削除しました (" + std::to_wstring(removed) + L" 件)。").c_str(), TVTest::LOG_TYPE_INFORMATION);
-        }
-    }
-
-    this->packetQueue.clear();
-
-    if (this->hMessageWnd)
-    {
-        auto hWnd = this->hMessageWnd;
-        DestroyWindow(hWnd);
-        this->hMessageWnd = nullptr;
-    }
-
-    this->proxySession = nullptr;
-
-    this->inputDialog = nullptr;
-
-    if (finalize)
-    {
-        auto hWnd = this->hPanelWnd;
-        this->hPanelWnd = nullptr;
-        DestroyWindow(hWnd);
-        if (this->hbrPanelBack)
-        {
-            DeleteObject(this->hbrPanelBack);
-            this->hbrPanelBack = nullptr;
-        }
-        for (size_t i = 0; i < _countof(this->hbrBRGYBacks); i++)
-        {
-            if (this->hbrBRGYBacks[i])
+            // 「すべて削除」で予約されたWebView2プロファイル削除。
+            // コントローラ・環境を閉じた後でなければ削除できない。
+            this->pendingWebView2ProfileDelete = false;
+            std::error_code ec;
+            auto removed = std::filesystem::remove_all(this->webView2DataDirectory, ec);
+            if (ec)
             {
-                DeleteObject(this->hbrBRGYBacks[i]);
-                this->hbrBRGYBacks[i] = nullptr;
+                this->m_pApp->AddLog((L"WebView2プロファイルを削除できませんでした: " + this->webView2DataDirectory).c_str(), TVTest::LOG_TYPE_WARNING);
+            }
+            else
+            {
+                this->m_pApp->AddLog((L"WebView2プロファイルを削除しました (" + std::to_wstring(removed) + L" 件)。").c_str(), TVTest::LOG_TYPE_INFORMATION);
             }
         }
-        if (this->hPanelFont)
+    });
+    guarded(L"Disable/ClearPacketQueue", [this]() { this->packetQueue.clear(); });
+    guarded(L"Disable/DestroyMessageWindow", [this]() {
+        if (this->hMessageWnd)
         {
-            DeleteObject(this->hPanelFont);
-            this->hPanelFont = nullptr;
+            auto hWnd = this->hMessageWnd;
+            this->hMessageWnd = nullptr;
+            DestroyWindow(hWnd);
         }
+    });
+    this->hMessageWnd = nullptr;
+    guarded(L"Disable/ReleaseProxySession", [this]() { this->proxySession = nullptr; });
+    this->proxySession = nullptr;
+    guarded(L"Disable/ReleaseInputDialog", [this]() { this->inputDialog = nullptr; });
+    this->inputDialog = nullptr;
+    if (finalize)
+    {
+        guarded(L"Disable/DestroyPanel", [this]() {
+            if (this->hPanelWnd)
+            {
+                auto hWnd = this->hPanelWnd;
+                this->hPanelWnd = nullptr;
+                DestroyWindow(hWnd);
+            }
+            if (this->hbrPanelBack)
+            {
+                DeleteObject(this->hbrPanelBack);
+                this->hbrPanelBack = nullptr;
+            }
+            for (size_t i = 0; i < _countof(this->hbrBRGYBacks); i++)
+            {
+                if (this->hbrBRGYBacks[i])
+                {
+                    DeleteObject(this->hbrBRGYBacks[i]);
+                    this->hbrBRGYBacks[i] = nullptr;
+                }
+            }
+            if (this->hPanelFont)
+            {
+                DeleteObject(this->hPanelFont);
+                this->hPanelFont = nullptr;
+            }
+        });
     }
 }
 
@@ -2481,29 +2606,54 @@ bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
         {
             this->m_pApp->AddLog(L"Html5EventMaskが範囲外のため、16bitに丸めて使います。", TVTest::LOG_TYPE_WARNING);
         }
-        InitWebView2();
+        // 以降は順序を保ったまま1ステップずつ例外分離する。途中の
+        // どれかが失敗しても、タイマー開始やproxySession生成など
+        // 後段の必須処理を飛ばさない。
+        RunGuarded(this->m_pApp, L"OnPluginEnable/InitWebView2", [this]() {
+            InitWebView2();
+        });
         // カードIDの読み取りを先に(別スレッドで)開始しておく
-        this->StartReadCardIdAsync();
-        this->LoadReservations();
-        this->EnsureDrcsCacheDirectory();
+        RunGuarded(this->m_pApp, L"OnPluginEnable/StartReadCardIdAsync", [this]() {
+            this->StartReadCardIdAsync();
+        });
+        RunGuarded(this->m_pApp, L"OnPluginEnable/LoadReservations", [this]() {
+            this->LoadReservations();
+        });
+        RunGuarded(this->m_pApp, L"OnPluginEnable/EnsureDrcsCacheDirectory", [this]() {
+            this->EnsureDrcsCacheDirectory();
+        });
         // DIAL用UDNは固定文字列にせず、永続化した一意な値を用意する
         // (inl側のdescription.xml/USNがこれを参照する前提)。
-        if (this->GetIniItem(L"CompanionPort", 0) > 0)
-        {
-            this->GetOrCreateCompanionUdn();
-        }
-        this->StartCompanion();
-        SetTimer(this->hMessageWnd, IDT_RESIZE, 1000, nullptr);
-        this->EnablePanelButtons(true);
-        if (this->GetIniItem(L"EnableNetwork", 0))
-        {
-            this->proxySession = std::unique_ptr<ProxySession>(new ProxySession());
-        }
+        RunGuarded(this->m_pApp, L"OnPluginEnable/GetOrCreateCompanionUdn", [this]() {
+            if (this->GetIniItem(L"CompanionPort", 0) > 0)
+            {
+                this->GetOrCreateCompanionUdn();
+            }
+        });
+        RunGuarded(this->m_pApp, L"OnPluginEnable/StartCompanion", [this]() {
+            this->StartCompanion();
+        });
+        RunGuarded(this->m_pApp, L"OnPluginEnable/SetTimer", [this]() {
+            SetTimer(this->hMessageWnd, IDT_RESIZE, 1000, nullptr);
+        });
+        RunGuarded(this->m_pApp, L"OnPluginEnable/EnablePanelButtons", [this]() {
+            this->EnablePanelButtons(true);
+        });
+        RunGuarded(this->m_pApp, L"OnPluginEnable/CreateProxySession", [this]() {
+            if (this->GetIniItem(L"EnableNetwork", 0))
+            {
+                this->proxySession = std::unique_ptr<ProxySession>(new ProxySession());
+            }
+        });
     }
     else
     {
-        this->EnablePanelButtons(false);
-        this->Disable(false);
+        RunGuarded(this->m_pApp, L"OnPluginDisable/EnablePanelButtons", [this]() {
+            this->EnablePanelButtons(false);
+        });
+        RunGuarded(this->m_pApp, L"OnPluginDisable/Disable", [this]() {
+            this->Disable(false);
+        });
     }
     return true;
     }
@@ -2590,47 +2740,66 @@ void CDataBroadcastingWV2::StartReadCardIdAsync()
     {
         return;
     }
-    // iniのCardIDはフォールバック。実カードが読めたらそちらを優先する
-    auto iniCardId = wstrToUTF8String(this->GetIniItem(L"CardID", L"").c_str());
-    if (!iniCardId.empty())
+    try
     {
-        std::lock_guard<std::mutex> lock(this->cardIdMutex);
-        if (this->cardId.empty())
+        // iniのCardIDはフォールバック。実カードが読めたらそちらを優先する
+        auto iniCardId = wstrToUTF8String(this->GetIniItem(L"CardID", L"").c_str());
+        if (!iniCardId.empty())
         {
-            this->cardId = iniCardId;
+            std::lock_guard<std::mutex> lock(this->cardIdMutex);
+            if (this->cardId.empty())
+            {
+                this->cardId = iniCardId;
+            }
         }
+        this->cardIdPolling = true;
+        this->cardIdThread = std::thread([this, iniCardId]() {
+            std::string previous;
+            bool first = true;
+            while (this->cardIdPolling)
+            {
+                // 1回の読み取り失敗でスレッドごと死なないよう分離する
+                RunGuarded(this->m_pApp, L"CardIdThread/Read", [this, &iniCardId, &previous, &first]() {
+                    auto id = this->ReadBCASCardID();
+                    if (id.empty())
+                    {
+                        // 実カードが無い間はiniフォールバックを保持する
+                        id = iniCardId;
+                    }
+                    if (first || id != previous)
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(this->cardIdMutex);
+                            this->cardId = id;
+                        }
+                        if (this->hMessageWnd)
+                        {
+                            PostMessageW(this->hMessageWnd, WM_APP_IRDID, 0, 0);
+                        }
+                        previous = id;
+                        first = false;
+                    }
+                });
+                for (int i = 0; i < 20 && this->cardIdPolling; i++)
+                {
+                    Sleep(100);
+                }
+            }
+        });
     }
-    this->cardIdPolling = true;
-    this->cardIdThread = std::thread([this, iniCardId]() {
-        std::string previous;
-        bool first = true;
-        while (this->cardIdPolling)
-        {
-            auto id = this->ReadBCASCardID();
-            if (id.empty())
-            {
-                // 実カードが無い間はiniフォールバックを保持する
-                id = iniCardId;
-            }
-            if (first || id != previous)
-            {
-                {
-                    std::lock_guard<std::mutex> lock(this->cardIdMutex);
-                    this->cardId = id;
-                }
-                if (this->hMessageWnd)
-                {
-                    PostMessageW(this->hMessageWnd, WM_APP_IRDID, 0, 0);
-                }
-                previous = id;
-                first = false;
-            }
-            for (int i = 0; i < 20 && this->cardIdPolling; i++)
-            {
-                Sleep(100);
-            }
-        }
-    });
+    catch (const std::exception& e)
+    {
+        // 開始できなかった場合は次回呼び出しで再試行できる状態に戻す
+        this->cardIdPolling = false;
+        this->cardIdStarted = false;
+        LogCaughtException(this->m_pApp, L"StartReadCardIdAsync", e);
+    }
+    catch (...)
+    {
+        this->cardIdPolling = false;
+        this->cardIdStarted = false;
+        LogCaughtUnknownException(this->m_pApp, L"StartReadCardIdAsync");
+    }
 }
 
 // 現在キャッシュされているカードIDをBML(WebView#1)へ送る (非ブロッキング)
