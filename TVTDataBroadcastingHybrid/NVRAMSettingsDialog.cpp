@@ -73,7 +73,7 @@ HRESULT NVRAMSettingsDialog::ReadNVRAM(std::function<HRESULT(HRESULT, nlohmann::
     nlohmann::json msg{ { "type", "nvramRead" }, { "filename", filename }, { "structure",structure } };
     std::ostringstream ss;
     // メッセージで通信するのは面倒なのでこうする
-    ss << "window.sendMessage(" << msg << ")";
+    ss << "window.sendMessage(" << msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << ")";
     auto ws = utf8StrToWString(ss.str().c_str());
     if (!this->webView)
     {
@@ -217,7 +217,7 @@ INT_PTR CALLBACK NVRAMSettingsDialog::DlgProc(HWND hDlg, UINT uMsg, WPARAM wPara
                         { "data", { buf } },
                     };
                     std::ostringstream ss;
-                    ss << msg;
+                    ss << msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                     auto ws = utf8StrToWString(ss.str().c_str());
                     pThis->webView->PostWebMessageAsJson(ws.c_str());
                     auto regionIndex = SendDlgItemMessageW(hDlg, IDC_COMBO_REGION, CB_GETCURSEL, 0, 0);
@@ -232,7 +232,7 @@ INT_PTR CALLBACK NVRAMSettingsDialog::DlgProc(HWND hDlg, UINT uMsg, WPARAM wPara
                                 { "data", { region.prefecture } },
                             };
                             std::ostringstream ss;
-                            ss << msg;
+                            ss << msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                             auto ws = utf8StrToWString(ss.str().c_str());
                             pThis->webView->PostWebMessageAsJson(ws.c_str());
                         }
@@ -244,7 +244,7 @@ INT_PTR CALLBACK NVRAMSettingsDialog::DlgProc(HWND hDlg, UINT uMsg, WPARAM wPara
                                 { "data", { region.regioncode } },
                             };
                             std::ostringstream ss;
-                            ss << msg;
+                            ss << msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                             auto ws = utf8StrToWString(ss.str().c_str());
                             pThis->webView->PostWebMessageAsJson(ws.c_str());
                         }
@@ -279,7 +279,7 @@ INT_PTR CALLBACK NVRAMSettingsDialog::DlgProc(HWND hDlg, UINT uMsg, WPARAM wPara
                         { "type", "nvramDelete" },
                     };
                     std::ostringstream ss;
-                    ss << msg;
+                    ss << msg.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                     auto ws = utf8StrToWString(ss.str().c_str());
                     pThis->webView->PostWebMessageAsJson(ws.c_str());
                 }
