@@ -1,4 +1,4 @@
-// ARIB-HTML5 (Hybridcast / BS4K) アプリケーションエンジン
+﻿// ARIB-HTML5 (Hybridcast / BS4K) アプリケーションエンジン
 // TVTDataBroadcastingHybrid.cppからincludeされる
 //
 // BML (WebView#1) からstartAITControlledApp等でlaunchHtml5が送られると
@@ -492,7 +492,7 @@ void CDataBroadcastingWV2::SendHtml5Config()
     {
         msg[key] = value;
     }
-    this->webView->PostWebMessageAsJson(utf8StrToWString(msg.dump().c_str()).c_str());
+    this->webView->PostWebMessageAsJson(utf8StrToWString(SafeJsonDump(msg).c_str()).c_str());
 }
 
 void CDataBroadcastingWV2::TuneToService(int originalNetworkId, int transportStreamId, int serviceId)
@@ -516,6 +516,7 @@ void CDataBroadcastingWV2::TuneToService(int originalNetworkId, int transportStr
             for (int channel = 0; ; channel++)
             {
                 TVTest::ChannelInfo channelInfo = {};
+                channelInfo.Size = sizeof(channelInfo);
                 if (!this->m_pApp->GetChannelInfo(space, channel, &channelInfo))
                 {
                     break;
@@ -1094,7 +1095,7 @@ void CDataBroadcastingWV2::PostToHtml5(const nlohmann::json& message)
 {
     if (this->html5WebView && this->html5Active)
     {
-        this->html5WebView->PostWebMessageAsJson(utf8StrToWString(message.dump().c_str()).c_str());
+        this->html5WebView->PostWebMessageAsJson(utf8StrToWString(SafeJsonDump(message).c_str()).c_str());
     }
 }
 
@@ -1171,7 +1172,7 @@ void CDataBroadcastingWV2::OnHtml5WebMessage(const nlohmann::json& a)
                 { "applicationId", a.value("applicationId", 0) },
                 { "aitUrl", a.contains("aitUrl") ? a["aitUrl"] : nlohmann::json() },
             };
-            this->webView->PostWebMessageAsJson(utf8StrToWString(msg.dump().c_str()).c_str());
+            this->webView->PostWebMessageAsJson(utf8StrToWString(SafeJsonDump(msg).c_str()).c_str());
         }
     }
     else if (type == "html5ExitManaged")
@@ -1332,11 +1333,11 @@ void CDataBroadcastingWV2::SaveHtml5Storage()
         }
     }
     this->WriteTextFileAtomically(
-        std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage.json", common.dump());
+        std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage.json", SafeJsonDump(common));
     this->WriteTextFileAtomically(
-        std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage_local.json", local.dump());
+        std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage_local.json", SafeJsonDump(local));
     this->WriteTextFileAtomically(
-        std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage_cert.json", cert.dump());
+        std::filesystem::path(this->baseDirectory) / L"aribhtml5_storage_cert.json", SafeJsonDump(cert));
 }
 
 nlohmann::json CDataBroadcastingWV2::HandleHtml5NativeRPC(const std::string& method, const nlohmann::json& params, bool& handled)
@@ -2144,7 +2145,7 @@ void CDataBroadcastingWV2::SaveReservations()
         snapshot = this->reservations;
     }
     this->WriteTextFileAtomically(
-        std::filesystem::path(this->baseDirectory) / L"reservations.json", snapshot.dump());
+        std::filesystem::path(this->baseDirectory) / L"reservations.json", SafeJsonDump(snapshot));
 }
 
 void CDataBroadcastingWV2::ReplaceReservations(const nlohmann::json& value)
@@ -2684,6 +2685,13 @@ void CDataBroadcastingWV2::DispatchRecordReservationsToEdcb()
 
 void CDataBroadcastingWV2::CheckReservations()
 {
+    try
+    {
+    // ini ReservationCheck=0 で予約チェックを止められる (切り分け用)
+    if (!this->GetIniItem(L"ReservationCheck", 1))
+    {
+        return;
+    }
     SyncProxySettingsFromIni(this->proxySession.get(), CaptureBaseUserAgent(this->webView.get()),
         [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
         [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
@@ -2798,6 +2806,15 @@ void CDataBroadcastingWV2::CheckReservations()
                 }
             }
         }
+    }
+    }
+    catch (const std::exception& e)
+    {
+        LogCaughtException(this->m_pApp, L"CheckReservations", e);
+    }
+    catch (...)
+    {
+        LogCaughtUnknownException(this->m_pApp, L"CheckReservations");
     }
 }
 
@@ -3505,6 +3522,13 @@ std::string LogoDataUrl(TVTest::CTVTestApp* app, WORD networkId, WORD serviceId)
 
 void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
 {
+    try
+    {
+    // ini ReceiverSnapshot=0 で受信機スナップショット更新を止められる (切り分け用)
+    if (!this->GetIniItem(L"ReceiverSnapshot", 1))
+    {
+        return;
+    }
     ULONGLONG tick = GetTickCount64();
     if (!forceEpgCache && tick - this->lastSnapshotTick < 5000)
     {
@@ -3513,8 +3537,8 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
     this->lastSnapshotTick = tick;
 
     nlohmann::json snapshot = nlohmann::json::object();
-    snapshot["serviceName"] = wstrToUTF8String(this->currentService.szServiceName);
-    snapshot["channelName"] = wstrToUTF8String(this->currentChannel.szChannelName);
+    snapshot["serviceName"] = wstrArrayToUTF8String(this->currentService.szServiceName);
+    snapshot["channelName"] = wstrArrayToUTF8String(this->currentChannel.szChannelName);
     snapshot["originalNetworkId"] = (int)this->currentChannel.NetworkID;
     snapshot["transportStreamId"] = (int)this->currentChannel.TransportStreamID;
     snapshot["serviceId"] = (int)this->currentService.ServiceID;
@@ -3702,6 +3726,15 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
         }
         std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
         this->epgCache = cache;
+    }
+    }
+    catch (const std::exception& e)
+    {
+        LogCaughtException(this->m_pApp, L"RefreshReceiverSnapshot", e);
+    }
+    catch (...)
+    {
+        LogCaughtUnknownException(this->m_pApp, L"RefreshReceiverSnapshot");
     }
 }
 
@@ -3979,7 +4012,7 @@ void CDataBroadcastingWV2::SaveViewingHistory()
         snapshot = this->viewingHistory;
     }
     this->WriteTextFileAtomically(
-        std::filesystem::path(this->baseDirectory) / L"viewing-history.json", snapshot.dump());
+        std::filesystem::path(this->baseDirectory) / L"viewing-history.json", SafeJsonDump(snapshot));
 }
 
 void CDataBroadcastingWV2::RecordViewingHistory()
@@ -3993,8 +4026,8 @@ void CDataBroadcastingWV2::RecordViewingHistory()
         { "originalNetworkId", (int)this->currentChannel.NetworkID },
         { "transportStreamId", (int)this->currentChannel.TransportStreamID },
         { "serviceId", (int)this->currentService.ServiceID },
-        { "serviceName", wstrToUTF8String(this->currentService.szServiceName) },
-        { "channelName", wstrToUTF8String(this->currentChannel.szChannelName) },
+        { "serviceName", wstrArrayToUTF8String(this->currentService.szServiceName) },
+        { "channelName", wstrArrayToUTF8String(this->currentChannel.szChannelName) },
         { "lastWatchedMs", UnixMillisNow() },
         { "watchCount", 1 },
     };
@@ -4092,13 +4125,15 @@ void CDataBroadcastingWV2::ShowChannelBanner()
               this->currentService.ServiceID) },
         { "timeoutMs", (int)this->GetIniItem(L"ChannelBannerTimeoutMs", 5000) },
     };
-    auto wjson = utf8StrToWString(msg.dump().c_str());
+    auto wjson = utf8StrToWString(SafeJsonDump(msg).c_str());
     this->webView->PostWebMessageAsJson(wjson.c_str());
 }
 
 void CDataBroadcastingWV2::ShowProgramCard(
     const TVTest::ProgramGuideProgramInfo& program, bool tuneToDataBroadcasting)
 {
+    try
+    {
     // 番組表で選んだ番組の案内カード。放送中の現在サービスなら
     // データ放送そのものも開く (番組表でdボタンを押した表示に相当)。
     long long startMs = EpgTimeToUnixMillis(program.StartTime);
@@ -4170,7 +4205,7 @@ void CDataBroadcastingWV2::ShowProgramCard(
     }
     nlohmann::json msg = {
         { "type", "programCard" },
-        { "serviceName", sameService ? wstrToUTF8String(this->currentService.szServiceName) : "" },
+        { "serviceName", sameService ? wstrArrayToUTF8String(this->currentService.szServiceName) : "" },
         { "title", title },
         { "text", text },
         { "genreName", genreName },
@@ -4185,8 +4220,17 @@ void CDataBroadcastingWV2::ShowProgramCard(
         { "recommendations", this->RecommendationsJson(5) },
         { "timeoutMs", 15000 },
     };
-    auto wjson = utf8StrToWString(msg.dump().c_str());
+    auto wjson = utf8StrToWString(SafeJsonDump(msg).c_str());
     this->webView->PostWebMessageAsJson(wjson.c_str());
+    }
+    catch (const std::exception& e)
+    {
+        LogCaughtException(this->m_pApp, L"ShowProgramCard", e);
+    }
+    catch (...)
+    {
+        LogCaughtUnknownException(this->m_pApp, L"ShowProgramCard");
+    }
 }
 
 
@@ -4227,7 +4271,7 @@ nlohmann::json CDataBroadcastingWV2::RecommendationsJson(size_t limit)
         }
     }
     int serviceWatchCount = 0;
-    std::string serviceName = wstrToUTF8String(this->currentService.szServiceName);
+    std::string serviceName = wstrArrayToUTF8String(this->currentService.szServiceName);
     for (auto&& entry : history)
     {
         if (entry.value("serviceName", std::string()) == serviceName)
@@ -4496,7 +4540,7 @@ void CDataBroadcastingWV2::ShowInfoList(
         { "lines", lines },
         { "timeoutMs", timeoutMs },
     };
-    auto wjson = utf8StrToWString(msg.dump().c_str());
+    auto wjson = utf8StrToWString(SafeJsonDump(msg).c_str());
     this->webView->PostWebMessageAsJson(wjson.c_str());
 }
 
@@ -4757,7 +4801,7 @@ void CDataBroadcastingWV2::SaveNotices()
         snapshot = this->notices;
     }
     this->WriteTextFileAtomically(
-        std::filesystem::path(this->baseDirectory) / L"notices.json", snapshot.dump());
+        std::filesystem::path(this->baseDirectory) / L"notices.json", SafeJsonDump(snapshot));
 }
 
 nlohmann::json CDataBroadcastingWV2::NoticesJson()
@@ -5097,7 +5141,7 @@ void CDataBroadcastingWV2::BroadcastCompanion(const nlohmann::json& message)
         std::lock_guard<std::mutex> lock(this->companionClientsMutex);
         clients = this->companionClients;
     }
-    auto payload = message.dump();
+    auto payload = SafeJsonDump(message);
     std::lock_guard<std::mutex> lock(this->companionSendMutex);
     for (auto client : clients)
     {
@@ -5222,12 +5266,12 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         body.append(buffer, (size_t)received);
     }
     auto sendJson = [client](const nlohmann::json& json) {
-        auto payload = json.dump();
+        auto payload = SafeJsonDump(json);
         SendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
             + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
     };
     auto sendJsonStatus = [client](const char* status, const nlohmann::json& json) {
-        auto payload = json.dump();
+        auto payload = SafeJsonDump(json);
         SendAll(client, std::string("HTTP/1.1 ") + status
             + "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
             + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
@@ -5602,7 +5646,7 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
             std::string error;
             if (!this->ValidateCompanionMessage(message, error))
             {
-                auto payload = nlohmann::json{ { "ok", false }, { "error", error } }.dump();
+                auto payload = SafeJsonDump(nlohmann::json{ { "ok", false }, { "error", error } });
                 SendAll(client, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
                     + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
             }
@@ -5612,7 +5656,7 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
             }
             else
             {
-                auto payload = nlohmann::json{ { "ok", false }, { "error", "queue full" } }.dump();
+                auto payload = SafeJsonDump(nlohmann::json{ { "ok", false }, { "error", "queue full" } });
                 SendAll(client, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
                     + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
             }
@@ -5634,7 +5678,7 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         }
         {
             std::lock_guard<std::mutex> lock(this->companionSendMutex);
-            SendWebSocketFrame(client, 0x1, this->CompanionStatus().dump());
+            SendWebSocketFrame(client, 0x1, SafeJsonDump(this->CompanionStatus()));
         }
         std::string pending = body;
         auto lastPing = GetTickCount64();
@@ -5735,7 +5779,7 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
                             if (message.value("type", std::string()) == "ping")
                             {
                                 std::lock_guard<std::mutex> lock(this->companionSendMutex);
-                                SendWebSocketFrame(client, 0x1, nlohmann::json{ { "type", "pong" } }.dump());
+                                SendWebSocketFrame(client, 0x1, SafeJsonDump(nlohmann::json{ { "type", "pong" } }));
                             }
                             else
                             {
