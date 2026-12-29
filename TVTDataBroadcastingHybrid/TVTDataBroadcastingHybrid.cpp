@@ -79,7 +79,7 @@ struct DeferralResponse
 {
     wil::com_ptr<ICoreWebView2Deferral> deferral;
     wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs> args;
-    DWORD statusCode;
+    DWORD statusCode = 0;
     std::wstring statusCodeText;
     std::wstring headers;
     std::vector<BYTE> content;
@@ -90,11 +90,11 @@ struct DeferralResponse
 
 struct UsedKey
 {
-    bool basic;
-    bool dataButton;
-    bool numericTuning;
-    bool special1;
-    bool special2;
+    bool basic = false;
+    bool dataButton = false;
+    bool numericTuning = false;
+    bool special1 = false;
+    bool special2 = false;
 };
 
 struct Status
@@ -112,7 +112,7 @@ private:
     std::mutex queueMutex;
     std::vector<BYTE> currentBlock;
     std::queue<std::vector<BYTE>> queue;
-    std::atomic<bool> invalidate;
+    std::atomic<bool> invalidate{ false };
     std::unordered_set<WORD> pidsToExclude;
     std::unordered_map<WORD, int> pcrPIDCandidates;
     int pcrPID = -1;
@@ -336,7 +336,7 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     // Plugins/TVTDataBroadcastingHybrid/WebView2/
     std::wstring webView2Directory;
 
-    std::atomic<bool> webViewLoaded;
+    std::atomic<bool> webViewLoaded{ false };
     PacketQueue packetQueue;
     std::vector<WCHAR> packetsToJsonBuf;
 
@@ -351,7 +351,8 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     HBRUSH hbrPanelBack = nullptr;
     HBRUSH hbrBRGYBacks[4] = {};
     HFONT hPanelFont = nullptr;
-    UINT panelInitialDpi;
+    // WM_INITDIALOGで実DPIに更新される。未設定のまま割らないよう96を既定にする
+    UINT panelInitialDpi = 96;
     std::vector<std::pair<HWND, RECT>> panelItems;
     wil::com_ptr<IBasicVideo> basicVideo;
     // MPC Video Rendererなどレンダラのフィルタ自身のIBasicVideoを遅延して探すため
@@ -387,7 +388,7 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     int currentVolume = MAX_VOLUME;
     bool useTVTestVolume = true;
     bool useTVTestChannelCommand = true;
-    UsedKey usedKey;
+    UsedKey usedKey{};
     // iniのEnableNetworkが1であればProxySessionが初期化されenableNetworkもtrueになる
     // ただしenableNetworkの方は実行時にボタンで切り替えられる
     std::unique_ptr<ProxySession> proxySession;
@@ -396,7 +397,7 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     Audio mainAudio;
     bool isPlayingMainAudio = true;
     std::unique_ptr<OneSegWindow> oneSegWindow;
-    bool oneSegWindowIsShown;
+    bool oneSegWindowIsShown = false;
     virtual bool OnChannelChange();
     virtual bool OnServiceChange();
     virtual bool OnServiceUpdate();
@@ -680,7 +681,7 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
         wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs> args;
         wil::com_ptr<ICoreWebView2Deferral> deferral;
         std::wstring path;
-        ULONGLONG deadline;
+        ULONGLONG deadline = 0;
     };
     std::vector<DB4KPendingRequest> db4kPending;
     bool RespondDB4KFile(ICoreWebView2WebResourceRequestedEventArgs* args, const std::wstring& path);
@@ -705,20 +706,109 @@ public:
 
 std::string wstrToUTF8String(const wchar_t* ws)
 {
+    if (!ws || !*ws)
+    {
+        return {};
+    }
     auto size = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 1)
+    {
+        return {};
+    }
     std::string result(size, 0);
     WideCharToMultiByte(CP_UTF8, 0, ws, -1, &result[0], size, nullptr, nullptr);
     result.resize(size - 1);
     return result;
 }
 
+// TVTest APIの固定長配列 (szServiceName[32]等) 用。終端が無い場合でも
+// 配列の外を読まないよう、最大長で打ち切って変換する。
+template <size_t N>
+std::string wstrArrayToUTF8String(const wchar_t (&ws)[N])
+{
+    size_t length = 0;
+    while (length < N && ws[length] != L'\0')
+    {
+        length++;
+    }
+    if (length == 0)
+    {
+        return {};
+    }
+    auto size = WideCharToMultiByte(CP_UTF8, 0, ws, (int)length, nullptr, 0, nullptr, nullptr);
+    if (size <= 0)
+    {
+        return {};
+    }
+    std::string result(size, 0);
+    WideCharToMultiByte(CP_UTF8, 0, ws, (int)length, &result[0], size, nullptr, nullptr);
+    return result;
+}
+
 std::wstring utf8StrToWString(const char* s)
 {
+    if (!s || !*s)
+    {
+        return {};
+    }
     auto size = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (size <= 1)
+    {
+        return {};
+    }
     std::wstring result(size, 0);
     MultiByteToWideChar(CP_UTF8, 0, s, -1, &result[0], size);
     result.resize(size - 1);
     return result;
+}
+
+// 不正なUTF-8を含む文字列でも例外を投げず、置換してJSON化する。
+// 放送由来・外部由来の文字列をdumpする経路は原則こちらを使う。
+std::string SafeJsonDump(const nlohmann::json& json)
+{
+    return json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+// WebMessage等の外部入力から型安全にフィールドを取り出す。
+// 欠落・型違いの場合は既定値を返し、例外を投げない。
+template <typename T>
+T JsonFieldOr(const nlohmann::json& json, const char* key, T defaultValue)
+{
+    auto it = json.find(key);
+    if (it == json.end())
+    {
+        return defaultValue;
+    }
+    try
+    {
+        return it->get<T>();
+    }
+    catch (const std::exception&)
+    {
+        return defaultValue;
+    }
+}
+
+// 例外をC/COM境界の外へ出さず、TVTestのログに残すための共通処理。
+void LogCaughtException(TVTest::CTVTestApp* app, const wchar_t* where, const std::exception& e)
+{
+    if (!app)
+    {
+        return;
+    }
+    auto message = std::wstring(L"例外を捕捉しました (") + where + L"): "
+        + utf8StrToWString(e.what());
+    app->AddLog(message.c_str(), TVTest::LOG_TYPE_ERROR);
+}
+
+void LogCaughtUnknownException(TVTest::CTVTestApp* app, const wchar_t* where)
+{
+    if (!app)
+    {
+        return;
+    }
+    auto message = std::wstring(L"不明な例外を捕捉しました (") + where + L")";
+    app->AddLog(message.c_str(), TVTest::LOG_TYPE_ERROR);
 }
 
 bool CDataBroadcastingWV2::GetPluginInfo(TVTest::PluginInfo* pInfo)
@@ -815,6 +905,8 @@ bool CDataBroadcastingWV2::OnChannelChange()
 
 bool CDataBroadcastingWV2::OnServiceUpdate()
 {
+    try
+    {
     int numServices;
     auto serviceIndex = this->m_pApp->GetService(&numServices);
     if (serviceIndex == -1)
@@ -823,6 +915,8 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
     }
     auto lastNetworkID = this->currentChannel.NetworkID;
     auto lastServiceID = this->currentService.ServiceID;
+    this->currentChannel = {};
+    this->currentChannel.Size = sizeof(this->currentChannel);
     this->m_pApp->GetCurrentChannelInfo(&this->currentChannel);
     // 過去のTVTestには音声ストリームが4より多く含まれていた場合範囲外アクセスが発生する問題があったので適当なパディングを入れる
     struct
@@ -830,6 +924,7 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
         TVTest::ServiceInfo serviceInfo;
         WORD padding[128];
     } currentService = {};
+    currentService.serviceInfo.Size = sizeof(currentService.serviceInfo);
     this->m_pApp->GetServiceInfo(serviceIndex, &currentService.serviceInfo);
     this->currentService = currentService.serviceInfo;
     std::unordered_set<WORD> pesPIDList;
@@ -840,6 +935,7 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
             TVTest::ServiceInfo serviceInfo;
             WORD padding[128];
         } serviceInfo = {};
+        serviceInfo.serviceInfo.Size = sizeof(serviceInfo.serviceInfo);
         if (this->m_pApp->GetServiceInfo(i, &serviceInfo.serviceInfo))
         {
             TVTest::ElementaryStreamInfoList videoESList = {};
@@ -897,6 +993,16 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
         }
     }
     Tune();
+    return true;
+    }
+    catch (const std::exception& e)
+    {
+        LogCaughtException(this->m_pApp, L"OnServiceUpdate", e);
+    }
+    catch (...)
+    {
+        LogCaughtUnknownException(this->m_pApp, L"OnServiceUpdate");
+    }
     return true;
 }
 
@@ -1086,6 +1192,8 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
     {
     case WM_TIMER:
     {
+        try
+        {
         switch (wParam)
         {
         case IDT_SHOW_EVR_WINDOW:
@@ -1139,6 +1247,15 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
             pThis->RefreshReceiverSnapshot(false);
             break;
         }
+        }
+        }
+        catch (const std::exception& e)
+        {
+            LogCaughtException(pThis->m_pApp, L"WM_TIMER", e);
+        }
+        catch (...)
+        {
+            LogCaughtUnknownException(pThis->m_pApp, L"WM_TIMER");
         }
         break;
     }
@@ -1252,8 +1369,18 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
     case WM_APP_RESPONSE:
     {
         auto response = std::unique_ptr<DeferralResponse>((DeferralResponse*)lParam);
+        if (!pThis->webView || !response->deferral)
+        {
+            break;
+        }
+        auto webView2 = pThis->webView.try_query<ICoreWebView2_2>();
+        if (!webView2)
+        {
+            response->deferral->Complete();
+            break;
+        }
         wil::com_ptr<ICoreWebView2Environment> env;
-        auto hr = pThis->webView.query<ICoreWebView2_2>()->get_Environment(env.put());
+        auto hr = webView2->get_Environment(env.put());
         if (FAILED(hr))
         {
             response->deferral->Complete();
@@ -1309,7 +1436,8 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
     }
     case WM_APP_INPUT:
     {
-        TVTest::ShowDialogInfo Info;
+        TVTest::ShowDialogInfo Info = {};
+        Info.Size = sizeof(Info);
 
         Info.Flags = TVTest::SHOW_DIALOG_FLAG_MODELESS;
         Info.hinst = g_hinstDLL;
@@ -1354,7 +1482,8 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
 
 HWND CDataBroadcastingWV2::GetFullscreenWindow()
 {
-    TVTest::HostInfo info;
+    TVTest::HostInfo info = {};
+    info.Size = sizeof(info);
     std::wstring appName(L"TVTest");
     if (this->m_pApp->GetHostInfo(&info))
     {
@@ -1427,7 +1556,8 @@ void CDataBroadcastingWV2::OnFilterGraphInitialized(TVTest::FilterGraphInfo* pIn
         }
     }
     std::vector<HWND> childWindows;
-    TVTest::HostInfo info;
+    TVTest::HostInfo info = {};
+    info.Size = sizeof(info);
     std::wstring appName(L"TVTest");
     if (this->m_pApp->GetHostInfo(&info))
     {
@@ -1584,9 +1714,17 @@ void CDataBroadcastingWV2::InitWebView2()
                 this->m_pApp->EnablePlugin(false);
                 return S_OK;
             }
-            if (controller != nullptr) {
-                this->webViewController = controller;
-                this->webViewController->get_CoreWebView2(this->webView.put());
+            if (controller == nullptr) {
+                this->m_pApp->AddLog(L"WebView2コントローラーを取得できませんでした。", TVTest::LOG_TYPE_ERROR);
+                this->m_pApp->EnablePlugin(false);
+                return S_OK;
+            }
+            this->webViewController = controller;
+            if (FAILED(this->webViewController->get_CoreWebView2(this->webView.put())) || !this->webView)
+            {
+                this->m_pApp->AddLog(L"WebView2を取得できませんでした。", TVTest::LOG_TYPE_ERROR);
+                this->m_pApp->EnablePlugin(false);
+                return S_OK;
             }
             auto hWebViewWnd = FindWindowExW(this->hMessageWnd, nullptr, nullptr, nullptr);
             this->hWebViewWnd = hWebViewWnd;
@@ -1602,10 +1740,12 @@ void CDataBroadcastingWV2::InitWebView2()
                 auto ff = controller2->put_DefaultBackgroundColor(c);
             }
             wil::com_ptr<ICoreWebView2Settings> settings;
-            this->webView->get_Settings(settings.put());
-            settings->put_IsScriptEnabled(TRUE);
-            settings->put_AreDefaultScriptDialogsEnabled(TRUE);
-            settings->put_IsWebMessageEnabled(TRUE);
+            if (SUCCEEDED(this->webView->get_Settings(settings.put())) && settings)
+            {
+                settings->put_IsScriptEnabled(TRUE);
+                settings->put_AreDefaultScriptDialogsEnabled(TRUE);
+                settings->put_IsWebMessageEnabled(TRUE);
+            }
 
             this->webViewController->put_ParentWindow(this->hContainerWnd);
             RECT bounds;
@@ -1614,7 +1754,13 @@ void CDataBroadcastingWV2::InitWebView2()
             SetWindowPos(hWebViewWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
             EventRegistrationToken token;
-            auto webView3 = this->webView.query<ICoreWebView2_3>();
+            auto webView3 = this->webView.try_query<ICoreWebView2_3>();
+            if (!webView3)
+            {
+                this->m_pApp->AddLog(L"WebView2のバージョンが古すぎます。(ICoreWebView2_3)", TVTest::LOG_TYPE_ERROR);
+                this->m_pApp->EnablePlugin(false);
+                return S_OK;
+            }
             webView3->SetVirtualHostNameToFolderMapping(L"TVTDataBroadcastingHybrid.invalid", resourceDirectory.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
 
             // 仮想ホスト以外へのリクエストは全てブロックする
@@ -1652,7 +1798,12 @@ void CDataBroadcastingWV2::InitWebView2()
                 else if (_wcsnicmp(L"https://TVTDataBroadcastingHybrid.invalid/", uri.get(), wcslen(L"https://TVTDataBroadcastingHybrid.invalid/")))
                 {
                     wil::com_ptr<ICoreWebView2Environment> env;
-                    hr = this->webView.query<ICoreWebView2_2>()->get_Environment(env.put());
+                    auto webView2 = this->webView.try_query<ICoreWebView2_2>();
+                    if (!webView2)
+                    {
+                        return E_NOINTERFACE;
+                    }
+                    hr = webView2->get_Environment(env.put());
                     if (FAILED(hr))
                     {
                         return hr;
@@ -1670,6 +1821,8 @@ void CDataBroadcastingWV2::InitWebView2()
 
             this->webView->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
                 [this, hWebViewWnd](ICoreWebView2* webview, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                try
+                {
                 wil::unique_cotaskmem_string message;
                 if (SUCCEEDED(args->get_WebMessageAsJson(message.put())))
                 {
@@ -1680,14 +1833,14 @@ void CDataBroadcastingWV2::InitWebView2()
                     {
                         return S_OK;
                     }
-                    auto type = a["type"].get<std::string>();
+                    auto type = JsonFieldOr<std::string>(a, "type", std::string());
                     if (type == "videoChanged")
                     {
-                        auto left = a["left"].get<double>();
-                        auto right = a["right"].get<double>();
-                        auto top = a["top"].get<double>();
-                        auto bottom = a["bottom"].get<double>();
-                        auto invisible = a["invisible"].get<bool>();
+                        auto left = JsonFieldOr<double>(a, "left", 0.0);
+                        auto right = JsonFieldOr<double>(a, "right", 0.0);
+                        auto top = JsonFieldOr<double>(a, "top", 0.0);
+                        auto bottom = JsonFieldOr<double>(a, "bottom", 0.0);
+                        auto invisible = JsonFieldOr<bool>(a, "invisible", false);
                         RECT r;
                         r.left = (int)std::floor(left);
                         r.right = (int)std::ceil(right);
@@ -1705,7 +1858,7 @@ void CDataBroadcastingWV2::InitWebView2()
                     }
                     else if (type == "invisible")
                     {
-                        auto invisible = a["invisible"].get<bool>();
+                        auto invisible = JsonFieldOr<bool>(a, "invisible", false);
                         this->bmlInvisible = invisible;
                         if (!this->html5Active)
                         {
@@ -1718,16 +1871,16 @@ void CDataBroadcastingWV2::InitWebView2()
                         // HTML5アプリケーション表示中はそちらの文書を優先して表示する
                         if (!this->html5Active)
                         {
-                            this->status.url = utf8StrToWString(a["url"].get<std::string>().c_str());
-                            this->status.receiving = a["receiving"].get<bool>();
-                            this->status.loading = a["loading"].get<bool>();
+                            this->status.url = utf8StrToWString(JsonFieldOr<std::string>(a, "url", std::string()).c_str());
+                            this->status.receiving = JsonFieldOr<bool>(a, "receiving", false);
+                            this->status.loading = JsonFieldOr<bool>(a, "loading", false);
                             this->status.html5 = false;
                             this->m_pApp->StatusItemNotify(1, TVTest::STATUS_ITEM_NOTIFY_REDRAW);
                         }
                     }
                     else if (type == "tune")
                     {
-                        this->TuneToService(a["originalNetworkId"].get<int>(), a["transportStreamId"].get<int>(), a["serviceId"].get<int>());
+                        this->TuneToService(JsonFieldOr<int>(a, "originalNetworkId", 0), JsonFieldOr<int>(a, "transportStreamId", 0), JsonFieldOr<int>(a, "serviceId", 0));
                     }
                     else if (type == "launchHtml5")
                     {
@@ -1735,13 +1888,13 @@ void CDataBroadcastingWV2::InitWebView2()
                         // 即再起動させない。autoStart:false は明示起動として抑止を解除する。
                         // フィールドが無い旧TSからの起動は従来どおり通す (後方互換)。
                         bool autoStartField = a.contains("autoStart") && a["autoStart"].is_boolean();
-                        if (autoStartField && a["autoStart"].get<bool>() && this->IsHtml5AutoStartSuppressed(a))
+                        if (autoStartField && JsonFieldOr<bool>(a, "autoStart", false) && this->IsHtml5AutoStartSuppressed(a))
                         {
                             this->m_pApp->AddLog(L"手動終了したHTML5アプリケーションの自動再起動を抑止しました。", TVTest::LOG_TYPE_INFORMATION);
                         }
                         else
                         {
-                            if (autoStartField && !a["autoStart"].get<bool>())
+                            if (autoStartField && !JsonFieldOr<bool>(a, "autoStart", false))
                             {
                                 this->ClearHtml5AutoStartSuppression();
                             }
@@ -1764,7 +1917,7 @@ void CDataBroadcastingWV2::InitWebView2()
                     else if (type == "killHtml5")
                     {
                         auto reason = (a.contains("reason") && a["reason"].is_string())
-                            ? a["reason"].get<std::string>() : std::string();
+                            ? JsonFieldOr<std::string>(a, "reason", std::string()) : std::string();
                         if (reason == "manual")
                         {
                             this->MarkHtml5ManuallyStopped();
@@ -1787,7 +1940,7 @@ void CDataBroadcastingWV2::InitWebView2()
                         // isCaptionExistent常時false是正の材料にする。
                         if (a.contains("existent") && a["existent"].is_boolean())
                         {
-                            this->captionExistent = a["existent"].get<bool>();
+                            this->captionExistent = JsonFieldOr<bool>(a, "existent", false);
                             this->PostToHtml5({
                                 { "type", "captionExistent" },
                                 { "existent", this->captionExistent },
@@ -1836,7 +1989,7 @@ void CDataBroadcastingWV2::InitWebView2()
                                 {
                                     nlohmann::json msg{ { "type", "changeInput" }, { "value", wstrToUTF8String(value.get()) } };
                                     std::stringstream ss;
-                                    ss << msg;
+                                    ss << SafeJsonDump(msg);
                                     auto wjson = utf8StrToWString(ss.str().c_str());
                                     this->webView->PostWebMessageAsJson(wjson.c_str());
                                 }
@@ -1844,18 +1997,18 @@ void CDataBroadcastingWV2::InitWebView2()
                                 {
                                     nlohmann::json msg{ { "type", "cancelInput" } };
                                     std::stringstream ss;
-                                    ss << msg;
+                                    ss << SafeJsonDump(msg);
                                     auto wjson = utf8StrToWString(ss.str().c_str());
                                     this->webView->PostWebMessageAsJson(wjson.c_str());
                                 }
                             };
                             auto inputDialog = new InputDialog(
-                                utf8StrToWString(a["characterType"].get<std::string>().c_str()),
+                                utf8StrToWString(JsonFieldOr<std::string>(a, "characterType", std::string()).c_str()),
                                 allowedCharacters.is_string() ? std::optional(utf8StrToWString(allowedCharacters.get<std::string>().c_str())) : std::nullopt,
-                                a["maxLength"].get<int>(),
-                                utf8StrToWString(a["value"].get<std::string>().c_str()),
+                                JsonFieldOr<int>(a, "maxLength", 0),
+                                utf8StrToWString(JsonFieldOr<std::string>(a, "value", std::string()).c_str()),
                                 std::move(cb),
-                                utf8StrToWString(a["inputMode"].get<std::string>().c_str())
+                                utf8StrToWString(JsonFieldOr<std::string>(a, "inputMode", std::string()).c_str())
                             );
                             PostMessageW(this->hMessageWnd, WM_APP_INPUT, 0, (LPARAM)inputDialog);
                         }
@@ -1866,8 +2019,8 @@ void CDataBroadcastingWV2::InitWebView2()
                     }
                     else if (type == "changeAudioStream")
                     {
-                        auto componentId = a["componentId"].get<int>();
-                        auto index = a["index"].get<int>();
+                        auto componentId = JsonFieldOr<int>(a, "componentId", 0);
+                        auto index = JsonFieldOr<int>(a, "index", 0);
                         auto&& channelId = a["channelId"];
                         if (componentId == -1)
                         {
@@ -1888,8 +2041,8 @@ void CDataBroadcastingWV2::InitWebView2()
                     }
                     else if (type == "changeMainAudioStream")
                     {
-                        auto componentId = a["componentId"].get<int>();
-                        auto index = a["index"].get<int>();
+                        auto componentId = JsonFieldOr<int>(a, "componentId", 0);
+                        auto index = JsonFieldOr<int>(a, "index", 0);
                         auto&& channelId = a["channelId"];
                         Audio audio;
                         audio.componentId = (BYTE)componentId;
@@ -1905,9 +2058,9 @@ void CDataBroadcastingWV2::InitWebView2()
                     }
                     else if (type == "serviceInfo")
                     {
-                        auto cProfile = a["cProfile"].get<bool>();
-                        auto serviceId = a["serviceId"].get<int>();
-                        auto networkId = a["networkId"].get<int>();
+                        auto cProfile = JsonFieldOr<bool>(a, "cProfile", false);
+                        auto serviceId = JsonFieldOr<int>(a, "serviceId", 0);
+                        auto networkId = JsonFieldOr<int>(a, "networkId", 0);
                         if (this->currentService.ServiceID == serviceId && this->currentChannel.NetworkID == networkId)
                         {
                             this->currentServiceIsOneSeg = cProfile;
@@ -1919,8 +2072,8 @@ void CDataBroadcastingWV2::InitWebView2()
                     }
                     else if (type == "startBrowser")
                     {
-                        auto uri = a["uri"].get<std::string>();
-                        auto fullscreen = a["fullscreen"].get<bool>();
+                        auto uri = JsonFieldOr<std::string>(a, "uri", std::string());
+                        auto fullscreen = JsonFieldOr<bool>(a, "fullscreen", false);
                         if (uri.starts_with("http://") || uri.starts_with("https://"))
                         {
 #if 0
@@ -1944,12 +2097,23 @@ void CDataBroadcastingWV2::InitWebView2()
                         }
                     }
                 }
+                }
+                catch (const std::exception& e)
+                {
+                    LogCaughtException(this->m_pApp, L"WebMessageReceived", e);
+                }
+                catch (...)
+                {
+                    LogCaughtUnknownException(this->m_pApp, L"WebMessageReceived");
+                }
                 return S_OK;
             }).Get(), &token);
 
             this->webView->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
                 [this](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
-                if (!this->webViewLoaded)
+                try
+                {
+                if (!this->webViewLoaded && this->webViewController)
                 {
                     // 動画ウィンドウといい感じに合成させるために必要 (Windows 8以降じゃないと動かないはず)
                     SetWindowLongW(this->hWebViewWnd, GWL_EXSTYLE, GetWindowLongW(this->hWebViewWnd, GWL_EXSTYLE) | WS_EX_LAYERED | WS_EX_TRANSPARENT);
@@ -1965,9 +2129,18 @@ void CDataBroadcastingWV2::InitWebView2()
                 this->SendIRDID();
                 this->SendHtml5Config();
                 this->webViewLoaded = true;
-                if (this->oneSegWindowIsShown)
+                if (this->oneSegWindowIsShown && this->webView)
                 {
                     this->webView->PostWebMessageAsJson(LR"({"type":"launchOneSeg"})");
+                }
+                }
+                catch (const std::exception& e)
+                {
+                    LogCaughtException(this->m_pApp, L"NavigationCompleted", e);
+                }
+                catch (...)
+                {
+                    LogCaughtUnknownException(this->m_pApp, L"NavigationCompleted");
                 }
                 return S_OK;
             }).Get(), &token);
@@ -2284,6 +2457,8 @@ void CDataBroadcastingWV2::CreateMessageWindow()
 
 bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
 {
+    try
+    {
     this->status = {};
     if (fEnable)
     {
@@ -2329,6 +2504,16 @@ bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
     {
         this->EnablePanelButtons(false);
         this->Disable(false);
+    }
+    return true;
+    }
+    catch (const std::exception& e)
+    {
+        LogCaughtException(this->m_pApp, L"OnPluginEnable", e);
+    }
+    catch (...)
+    {
+        LogCaughtUnknownException(this->m_pApp, L"OnPluginEnable");
     }
     return true;
 }
@@ -2462,7 +2647,7 @@ void CDataBroadcastingWV2::PostIRDID()
     };
     if (this->webView)
     {
-        this->webView->PostWebMessageAsJson(utf8StrToWString(msg.dump().c_str()).c_str());
+        this->webView->PostWebMessageAsJson(utf8StrToWString(SafeJsonDump(msg).c_str()).c_str());
     }
     this->PostToHtml5({
         { "type", "deviceIdentifier" },
@@ -2586,7 +2771,7 @@ void CDataBroadcastingWV2::UpdateCaptionState(bool showIndicator)
     if (this->webView)
     {
         std::stringstream ss;
-        ss << msg;
+        ss << SafeJsonDump(msg);
         auto wjson = utf8StrToWString(ss.str().c_str());
         this->webView->PostWebMessageAsJson(wjson.c_str());
     }
@@ -2603,7 +2788,7 @@ void CDataBroadcastingWV2::UpdateVolume()
     }
     nlohmann::json msg{ { "type", "volume" }, { "value", this->useTVTestVolume ? this->currentVolume / (double)MAX_VOLUME : 1.0 } };
     std::stringstream ss;
-    ss << msg;
+    ss << SafeJsonDump(msg);
     auto wjson = utf8StrToWString(ss.str().c_str());
     this->webView->PostWebMessageAsJson(wjson.c_str());
 }
@@ -2650,7 +2835,7 @@ void CDataBroadcastingWV2::UpdateNetworkState()
     }
     nlohmann::json msg{ { "type", "enableNetwork" }, { "enable", this->enableNetwork } };
     std::stringstream ss;
-    ss << msg;
+    ss << SafeJsonDump(msg);
     auto wjson = utf8StrToWString(ss.str().c_str());
     this->webView->PostWebMessageAsJson(wjson.c_str());
 }
@@ -2726,7 +2911,8 @@ void CDataBroadcastingWV2::ShowRemoteControlDialog()
 {
     if (!this->hRemoteWnd)
     {
-        TVTest::ShowDialogInfo Info;
+        TVTest::ShowDialogInfo Info = {};
+        Info.Size = sizeof(Info);
 
         Info.Flags = TVTest::SHOW_DIALOG_FLAG_MODELESS;
         Info.hinst = g_hinstDLL;
@@ -2957,7 +3143,7 @@ bool CDataBroadcastingWV2::OnCommand(int ID)
             {
                 nlohmann::json msg{ { "type", "key" }, { "keyCode", command->second.keyCode } };
                 std::stringstream ss;
-                ss << msg;
+                ss << SafeJsonDump(msg);
                 auto wjson = utf8StrToWString(ss.str().c_str());
                 this->webView->PostWebMessageAsJson(wjson.c_str());
             }
@@ -3264,7 +3450,8 @@ INT_PTR CALLBACK CDataBroadcastingWV2::SettingsDlgProc(HWND hDlg, UINT uMsg, WPA
             }
             else
             {
-                TVTest::ShowDialogInfo Info;
+                TVTest::ShowDialogInfo Info = {};
+                Info.Size = sizeof(Info);
 
                 Info.Flags = 0;
                 Info.hinst = g_hinstDLL;
@@ -3295,7 +3482,8 @@ INT_PTR CALLBACK CDataBroadcastingWV2::SettingsDlgProc(HWND hDlg, UINT uMsg, WPA
 
 bool CDataBroadcastingWV2::OnPluginSettings(HWND hwndOwner)
 {
-    TVTest::ShowDialogInfo Info;
+    TVTest::ShowDialogInfo Info = {};
+    Info.Size = sizeof(Info);
 
     Info.Flags = 0;
     Info.hinst = g_hinstDLL;
@@ -3324,7 +3512,8 @@ bool CDataBroadcastingWV2::OnPanelItemNotify(TVTest::PanelItemEventInfo* pInfo)
     case TVTest::PANEL_ITEM_EVENT_CREATE:
     {
         auto createEventInfo = CONTAINING_RECORD(pInfo, TVTest::PanelItemCreateEventInfo, EventInfo);
-        TVTest::ShowDialogInfo Info;
+        TVTest::ShowDialogInfo Info = {};
+        Info.Size = sizeof(Info);
 
         Info.Flags = TVTest::SHOW_DIALOG_FLAG_MODELESS;
         Info.hinst = g_hinstDLL;
@@ -3417,7 +3606,7 @@ void CDataBroadcastingWV2::UpdateAudioStream()
         msg["channelId"] = this->mainAudio.getChannelId().value();
     }
     std::stringstream ss;
-    ss << msg;
+    ss << SafeJsonDump(msg);
     auto wjson = utf8StrToWString(ss.str().c_str());
     this->webView->PostWebMessageAsJson(wjson.c_str());
 }
