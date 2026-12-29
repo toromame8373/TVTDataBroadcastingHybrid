@@ -422,11 +422,15 @@ void CDataBroadcastingWV2::SendHtml5Config()
     {
         return;
     }
+    // 各項目は個別に例外分離する。予約読み込みやUA組み立てなど
+    // 1項目が失敗しても、config自体の送信は止めない (失敗した
+    // 項目は既定値で送り、例外はTVTestログに残す)。
     // getResidentAppVersion("AITControlledApp")の戻り値 (IPTVFJが割り当てる値なので設定で与える)
     // ResidentAppVersion=AITControlledApp:IPTVF,HTML5,1.0,0
     nlohmann::json residentAppVersion = nlohmann::json::object();
-    auto rav = this->GetIniItem(L"ResidentAppVersion", L"AITControlledApp:IPTV-F,HTML5_ph0,1,0");
-    {
+    RunGuarded(this->m_pApp, L"SendHtml5Config/ResidentAppVersion", [this, &residentAppVersion]() {
+        nlohmann::json parsed = nlohmann::json::object();
+        auto rav = this->GetIniItem(L"ResidentAppVersion", L"AITControlledApp:IPTV-F,HTML5_ph0,1,0");
         std::wstringstream ss(rav);
         std::wstring item;
         while (std::getline(ss, item, L';'))
@@ -454,41 +458,81 @@ void CDataBroadcastingWV2::SendHtml5Config()
             }
             if (!values.empty())
             {
-                residentAppVersion[name] = values;
+                parsed[name] = values;
             }
         }
-    }
-    this->LoadReservations();
-    nlohmann::json reservations;
-    {
+        residentAppVersion = parsed;
+    });
+    RunGuarded(this->m_pApp, L"SendHtml5Config/LoadReservations", [this]() {
+        this->LoadReservations();
+    });
+    nlohmann::json reservations = nlohmann::json::array();
+    RunGuarded(this->m_pApp, L"SendHtml5Config/ReservationsSnapshot", [this, &reservations]() {
         std::lock_guard<std::mutex> lock(this->reservationsMutex);
-        reservations = this->reservations;
-    }
+        if (this->reservations.is_array())
+        {
+            reservations = this->reservations;
+        }
+    });
     // proxy側の設定 (証明書検証の明示許可・BML/AIT用UAとAccept) をiniから反映する。
     // BML双方向通信とXML-AITプル取得はこの設定で送られる
-    SyncProxySettingsFromIni(this->proxySession.get(), CaptureBaseUserAgent(this->webView.get()),
-        [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
-        [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
+    RunGuarded(this->m_pApp, L"SendHtml5Config/SyncProxySettings", [this]() {
+        SyncProxySettingsFromIni(this->proxySession.get(), CaptureBaseUserAgent(this->webView.get()),
+            [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
+            [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
+    });
     // getIRDID / getDeviceIdentifier用のID一覧 (ini + 実カード。実カード優先)
-    this->StartReadCardIdAsync();
+    RunGuarded(this->m_pApp, L"SendHtml5Config/StartReadCardIdAsync", [this]() {
+        this->StartReadCardIdAsync();
+    });
     std::string cardId;
-    {
+    RunGuarded(this->m_pApp, L"SendHtml5Config/CardIdSnapshot", [this, &cardId]() {
         std::lock_guard<std::mutex> lock(this->cardIdMutex);
         cardId = this->cardId;
-    }
+    });
+    nlohmann::json deviceIdentifiers = nlohmann::json::object();
+    RunGuarded(this->m_pApp, L"SendHtml5Config/DeviceIdentifiers", [this, &deviceIdentifiers, &cardId]() {
+        deviceIdentifiers = BuildDeviceIdentifiersJson(this->GetIniItem(L"DeviceIdentifier", L""), cardId);
+    });
+    bool autoStartBroadcastAIT = true;
+    RunGuarded(this->m_pApp, L"SendHtml5Config/AutoStartBroadcastAIT", [this, &autoStartBroadcastAIT]() {
+        autoStartBroadcastAIT = BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"AutoStartBroadcastAIT", L"1"), true);
+    });
+    std::string browserVersion = "1.0";
+    RunGuarded(this->m_pApp, L"SendHtml5Config/BrowserVersion", [this, &browserVersion]() {
+        browserVersion = wstrToUTF8String(NormalizeVersionPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"), L"1.0").c_str());
+    });
+    int eventMask = 0xffff;
+    RunGuarded(this->m_pApp, L"SendHtml5Config/EventMask", [this, &eventMask]() {
+        eventMask = this->GetHtml5EventMask();
+    });
+    std::string fontAssignmentMode = "split";
+    RunGuarded(this->m_pApp, L"SendHtml5Config/FontAssignmentMode", [this, &fontAssignmentMode]() {
+        fontAssignmentMode = wstrToUTF8String(BroadcastSettings::NormalizeFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")).c_str());
+    });
     nlohmann::json msg{
         { "type", "html5Config" },
         { "enabled", this->html5Enabled && this->proxySession != nullptr },
-        { "autoStartBroadcastAIT", BroadcastSettings::ParseBroadcastBool(this->GetIniItem(L"AutoStartBroadcastAIT", L"1"), true) },
+        { "autoStartBroadcastAIT", autoStartBroadcastAIT },
         { "residentAppVersion", residentAppVersion },
-        { "browserVersion", wstrToUTF8String(NormalizeVersionPart(this->GetIniItem(L"Html5BrowserVersion", L"1.0"), L"1.0").c_str()) },
-        { "eventMask", this->GetHtml5EventMask() },
-        { "fontAssignmentMode", wstrToUTF8String(BroadcastSettings::NormalizeFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")).c_str()) },
+        { "browserVersion", browserVersion },
+        { "eventMask", eventMask },
+        { "fontAssignmentMode", fontAssignmentMode },
         { "fontBaseUrl", "https://tvtdatabroadcastinghybrid.invalid/dist/" },
         { "reservations", reservations },
-        { "deviceIdentifiers", BuildDeviceIdentifiersJson(this->GetIniItem(L"DeviceIdentifier", L""), cardId) },
+        { "deviceIdentifiers", deviceIdentifiers },
     };
-    for (auto&& [key, value] : this->ReceiverSettingsJson().items())
+    // ReceiverSettingsJsonはBuildUserAgent等を含むため、失敗しても
+    // 上の基本項目だけでconfigを送れるよう分離する。
+    nlohmann::json receiverSettings = nlohmann::json::object();
+    RunGuarded(this->m_pApp, L"SendHtml5Config/ReceiverSettingsJson", [this, &receiverSettings]() {
+        auto settings = this->ReceiverSettingsJson();
+        if (settings.is_object())
+        {
+            receiverSettings = settings;
+        }
+    });
+    for (auto&& [key, value] : receiverSettings.items())
     {
         msg[key] = value;
     }
@@ -733,11 +777,20 @@ void CDataBroadcastingWV2::CreateHtml5WebView()
     {
         return;
     }
+    if (!this->webViewEnvironment)
+    {
+        this->m_pApp->AddLog(L"HTML5エンジン用WebView2環境がありません", TVTest::LOG_TYPE_ERROR);
+        return;
+    }
     this->html5Creating = true;
+    try
+    {
     this->webViewEnvironment->CreateCoreWebView2Controller(this->hMessageWnd, Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
         [this](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
         this->html5Creating = false;
-        if (FAILED(result) || controller == nullptr || !this->webView)
+        try
+        {
+        if (FAILED(result) || controller == nullptr || !this->webView || !this->webViewController)
         {
             this->m_pApp->AddLog(L"HTML5エンジン用WebView2を初期化できませんでした", TVTest::LOG_TYPE_ERROR);
             return S_OK;
@@ -751,8 +804,23 @@ void CDataBroadcastingWV2::CreateHtml5WebView()
             COREWEBVIEW2_COLOR c = {};
             controller2->put_DefaultBackgroundColor(c);
         }
+        if (!this->html5WebView)
+        {
+            this->m_pApp->AddLog(L"HTML5エンジン用WebView2を取得できませんでした", TVTest::LOG_TYPE_ERROR);
+            this->html5Controller->Close();
+            this->html5Controller.reset();
+            return S_OK;
+        }
         wil::com_ptr<ICoreWebView2Settings> settings;
         this->html5WebView->get_Settings(settings.put());
+        if (!settings)
+        {
+            this->m_pApp->AddLog(L"HTML5エンジン用WebView2設定を取得できませんでした", TVTest::LOG_TYPE_ERROR);
+            this->html5WebView.reset();
+            this->html5Controller->Close();
+            this->html5Controller.reset();
+            return S_OK;
+        }
         settings->put_IsScriptEnabled(TRUE);
         settings->put_AreDefaultScriptDialogsEnabled(TRUE);
         settings->put_IsWebMessageEnabled(TRUE);
@@ -821,24 +889,34 @@ void CDataBroadcastingWV2::CreateHtml5WebView()
         // ステータスバーに読み込み中のHTML5文書を表示する
         this->html5WebView->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
             [this](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
-            wil::unique_cotaskmem_string uri;
-            if (SUCCEEDED(args->get_Uri(uri.put())))
-            {
-                this->SetHtml5Status(uri.get(), true);
-            }
+            RunGuarded(this->m_pApp, L"Html5NavigationStarting", [this, args]() {
+                wil::unique_cotaskmem_string uri;
+                if (args && SUCCEEDED(args->get_Uri(uri.put())))
+                {
+                    this->SetHtml5Status(uri.get(), true);
+                }
+            });
             return S_OK;
         }).Get(), &token);
         this->html5WebView->add_SourceChanged(Callback<ICoreWebView2SourceChangedEventHandler>(
             [this](ICoreWebView2* sender, ICoreWebView2SourceChangedEventArgs* args) -> HRESULT {
-            wil::unique_cotaskmem_string uri;
-            if (this->html5WebView && SUCCEEDED(this->html5WebView->get_Source(uri.put())))
-            {
-                this->SetHtml5Status(uri.get(), true);
-            }
+            RunGuarded(this->m_pApp, L"Html5SourceChanged", [this]() {
+                wil::unique_cotaskmem_string uri;
+                if (this->html5WebView && SUCCEEDED(this->html5WebView->get_Source(uri.put())))
+                {
+                    this->SetHtml5Status(uri.get(), true);
+                }
+            });
             return S_OK;
         }).Get(), &token);
         this->html5WebView->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
             [this](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+            try
+            {
+            if (!args)
+            {
+                return S_OK;
+            }
             if (!this->html5Layered && this->hHtml5WebViewWnd)
             {
                 // 動画ウィンドウと合成させる
@@ -858,17 +936,70 @@ void CDataBroadcastingWV2::CreateHtml5WebView()
                 args->get_WebErrorStatus(&status);
                 this->m_pApp->AddLog((L"HTML5アプリケーションの取得に失敗しました (WebErrorStatus=" + std::to_wstring((int)status) + L")").c_str(), TVTest::LOG_TYPE_WARNING);
             }
+            }
+            catch (const std::exception& e)
+            {
+                LogCaughtException(this->m_pApp, L"Html5NavigationCompleted", e);
+            }
+            catch (...)
+            {
+                LogCaughtUnknownException(this->m_pApp, L"Html5NavigationCompleted");
+            }
             return S_OK;
         }).Get(), &token);
         // 新しいウィンドウは開かせない
         this->html5WebView->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
             [this](ICoreWebView2* sender, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
-            args->put_Handled(TRUE);
+            if (args)
+            {
+                args->put_Handled(TRUE);
+            }
             return S_OK;
         }).Get(), &token);
-        this->NavigateHtml5();
+        RunGuarded(this->m_pApp, L"CreateHtml5WebView/NavigateHtml5", [this]() {
+            this->NavigateHtml5();
+        });
+        }
+        catch (const std::exception& e)
+        {
+            // 部分初期化のまま再利用されないよう参照を全部戻す
+            LogCaughtException(this->m_pApp, L"CreateHtml5WebView", e);
+            this->html5WebView.reset();
+            if (this->html5Controller)
+            {
+                this->html5Controller->Close();
+                this->html5Controller.reset();
+            }
+            this->hHtml5WebViewWnd = nullptr;
+            this->html5Layered = false;
+            this->html5Active = false;
+        }
+        catch (...)
+        {
+            LogCaughtUnknownException(this->m_pApp, L"CreateHtml5WebView");
+            this->html5WebView.reset();
+            if (this->html5Controller)
+            {
+                this->html5Controller->Close();
+                this->html5Controller.reset();
+            }
+            this->hHtml5WebViewWnd = nullptr;
+            this->html5Layered = false;
+            this->html5Active = false;
+        }
         return S_OK;
     }).Get());
+    }
+    catch (const std::exception& e)
+    {
+        this->html5Creating = false;
+        LogCaughtException(this->m_pApp, L"CreateHtml5WebView/Start", e);
+    }
+    catch (...)
+    {
+        this->html5Creating = false;
+        LogCaughtUnknownException(this->m_pApp, L"CreateHtml5WebView/Start");
+    }
 }
 
 void CDataBroadcastingWV2::NavigateHtml5()
@@ -950,39 +1081,56 @@ void CDataBroadcastingWV2::StopHtml5(bool reloadBML)
     this->html5Active = false;
     this->html5Unmanaged = false;
     this->html5LastVideo = nullptr;
-    if (this->html5WebView)
-    {
-        this->html5WebView->Stop();
-        this->html5WebView->Navigate(L"about:blank");
-    }
-    if (this->html5Controller)
-    {
-        this->html5Controller->put_IsVisible(FALSE);
-    }
-    if (this->caption)
-    {
-        this->UpdateCaptionState(false);
-    }
-    this->RestoreMainAudio();
-    if (this->html5Muted)
-    {
-        this->html5Muted = false;
-        this->m_pApp->SetMute(false);
-    }
+    // 各段階を個別分離し、途中例外でもBML表示復帰・Reload・
+    // ステータス復帰まで必ず到達させる。
+    RunGuarded(this->m_pApp, L"StopHtml5/StopWebView", [this]() {
+        if (this->html5WebView)
+        {
+            this->html5WebView->Stop();
+            this->html5WebView->Navigate(L"about:blank");
+        }
+        if (this->html5Controller)
+        {
+            this->html5Controller->put_IsVisible(FALSE);
+        }
+    });
+    RunGuarded(this->m_pApp, L"StopHtml5/UpdateCaptionState", [this]() {
+        if (this->caption)
+        {
+            this->UpdateCaptionState(false);
+        }
+    });
+    RunGuarded(this->m_pApp, L"StopHtml5/RestoreMainAudio", [this]() {
+        this->RestoreMainAudio();
+    });
+    RunGuarded(this->m_pApp, L"StopHtml5/Unmute", [this]() {
+        if (this->html5Muted)
+        {
+            this->html5Muted = false;
+            this->m_pApp->SetMute(false);
+        }
+    });
+    this->html5Muted = false;
     // BMLの映像位置に戻す
     this->invisible = this->bmlInvisible;
     this->videoRect = this->bmlVideoRect;
-    this->ResizeVideoWindow();
-    if (this->webView)
-    {
-        this->webView->PostWebMessageAsJson(LR"({"type":"bmlVisibility","visible":true})");
-        this->webView->PostWebMessageAsJson(LR"({"type":"html5Stopped"})");
-        if (reloadBML)
+    RunGuarded(this->m_pApp, L"StopHtml5/ResizeVideoWindow", [this]() {
+        this->ResizeVideoWindow();
+    });
+    RunGuarded(this->m_pApp, L"StopHtml5/RestoreBmlVisibility", [this]() {
+        if (this->webView)
+        {
+            this->webView->PostWebMessageAsJson(LR"({"type":"bmlVisibility","visible":true})");
+            this->webView->PostWebMessageAsJson(LR"({"type":"html5Stopped"})");
+        }
+    });
+    RunGuarded(this->m_pApp, L"StopHtml5/ReloadBml", [this, reloadBML]() {
+        if (reloadBML && this->webView)
         {
             // 再選局した直後の状態と同様に動作する
             this->webView->Reload();
         }
-    }
+    });
     if (reloadBML)
     {
         // BS4K: 再選局と同等なのでAUTOSTARTのアプリケーションを改めて起動する
@@ -990,15 +1138,20 @@ void CDataBroadcastingWV2::StopHtml5(bool reloadBML)
         this->db4kWaitingEntry.clear();
     }
     // ステータス表示をBMLに戻す (次のBML文書遷移で更新される)
-    if (this->status.html5)
-    {
-        this->status.html5 = false;
-        this->status.url.clear();
-        this->status.loading = false;
-        this->status.receiving = false;
-        this->m_pApp->StatusItemNotify(1, TVTest::STATUS_ITEM_NOTIFY_REDRAW);
-    }
-    this->m_pApp->AddLog(L"HTML5アプリケーションを終了しました", TVTest::LOG_TYPE_INFORMATION);
+    RunGuarded(this->m_pApp, L"StopHtml5/RestoreStatus", [this]() {
+        if (this->status.html5)
+        {
+            this->status.html5 = false;
+            this->status.url.clear();
+            this->status.loading = false;
+            this->status.receiving = false;
+            this->m_pApp->StatusItemNotify(1, TVTest::STATUS_ITEM_NOTIFY_REDRAW);
+        }
+    });
+    this->status.html5 = false;
+    RunGuarded(this->m_pApp, L"StopHtml5/Log", [this]() {
+        this->m_pApp->AddLog(L"HTML5アプリケーションを終了しました", TVTest::LOG_TYPE_INFORMATION);
+    });
 }
 
 void CDataBroadcastingWV2::SetHtml5Status(LPCWSTR uri, bool loading)
@@ -2116,25 +2269,29 @@ void CDataBroadcastingWV2::LoadReservations()
     {
         return;
     }
-    this->reservationsLoaded = true;
     nlohmann::json json;
     bool existed = false;
     if (!this->ReadJsonFileWithCorruptBackup(
-            std::filesystem::path(this->baseDirectory) / L"reservations.json", json, existed)
-        || !json.is_array())
+            std::filesystem::path(this->baseDirectory) / L"reservations.json", json, existed))
     {
+        // 読み込み失敗時はフラグを立てず、次回呼び出しで再試行する
         return;
     }
-    this->reservations = nlohmann::json::array();
-    for (auto&& r : json)
+    nlohmann::json loaded = nlohmann::json::array();
+    if (json.is_array())
     {
-        std::string error;
-        if (ValidReservation(r) && this->ValidateReservationForStorage(r, error)
-            && this->reservations.size() < 256)
+        for (auto&& r : json)
         {
-            this->reservations.push_back(r);
+            std::string error;
+            if (ValidReservation(r) && this->ValidateReservationForStorage(r, error)
+                && loaded.size() < 256)
+            {
+                loaded.push_back(r);
+            }
         }
     }
+    this->reservations = loaded;
+    this->reservationsLoaded = true;
 }
 
 void CDataBroadcastingWV2::SaveReservations()
@@ -2423,6 +2580,14 @@ void CDataBroadcastingWV2::DispatchRecordReservationsToEdcb()
     {
         return;
     }
+    // どの経路で抜けても実行中フラグを戻す。スレッドへ引き渡す
+    // 時点で所有権を移し、スレッド側のRAIIが終了時に戻す。
+    struct DispatchRunningGuard
+    {
+        std::atomic<bool>* flag;
+        ~DispatchRunningGuard() { if (flag) { *flag = false; } }
+    };
+    DispatchRunningGuard runningGuard{ &this->edcbDispatchRunning };
     this->LoadReservations();
     auto now = UnixMillisNow();
     struct Job
@@ -2538,8 +2703,7 @@ void CDataBroadcastingWV2::DispatchRecordReservationsToEdcb()
     }
     if (jobs.empty())
     {
-        this->edcbDispatchRunning = false;
-        return;
+        return; // runningGuardがフラグを戻す
     }
     // 番組名・局名・概要はTVTest APIで引く (呼び出しスレッド側)。
     for (auto&& job : jobs)
@@ -2554,14 +2718,16 @@ void CDataBroadcastingWV2::DispatchRecordReservationsToEdcb()
             query.EventID = job.reserve.eventID;
             if (auto* event = this->m_pApp->GetEpgEventInfo(&query))
             {
-                if (job.title.empty() && event->pszEventName)
-                {
-                    job.title = event->pszEventName;
-                }
-                if (event->pszEventText)
-                {
-                    job.reserve.comment = event->pszEventText;
-                }
+                RunGuarded(this->m_pApp, L"DispatchRecordReservationsToEdcb/EpgEvent", [this, &job, event]() {
+                    if (job.title.empty() && event->pszEventName)
+                    {
+                        job.title = event->pszEventName;
+                    }
+                    if (event->pszEventText)
+                    {
+                        job.reserve.comment = event->pszEventText;
+                    }
+                });
                 this->m_pApp->FreeEpgEventInfo(event);
             }
         }
@@ -2611,9 +2777,19 @@ void CDataBroadcastingWV2::DispatchRecordReservationsToEdcb()
     {
         this->edcbDispatchThread.join();
     }
+    // スレッド生成に失敗した場合はrunningGuardがフラグを戻す
     this->edcbDispatchThread = std::thread([this, settings, jobs = std::move(jobs)]() mutable {
+        struct DispatchRunningGuard
+        {
+            std::atomic<bool>* flag;
+            ~DispatchRunningGuard() { if (flag) { *flag = false; } }
+        };
+        DispatchRunningGuard threadGuard{ &this->edcbDispatchRunning };
+        try
+        {
         for (auto&& job : jobs)
         {
+          RunGuarded(this->m_pApp, L"DispatchRecordReservationsToEdcb/Job", [this, &settings, &job]() {
             std::wstring error;
             std::vector<uint8_t> response;
             edcbcore::Reserve reserve;
@@ -2678,9 +2854,20 @@ void CDataBroadcastingWV2::DispatchRecordReservationsToEdcb()
                     (L"録画予約をEDCBへ渡せませんでした: " + job.title + L" / " + error).c_str(),
                     TVTest::LOG_TYPE_ERROR);
             }
+          });
         }
-        this->edcbDispatchRunning = false;
+        }
+        catch (const std::exception& e)
+        {
+            LogCaughtException(this->m_pApp, L"DispatchRecordReservationsToEdcb/Thread", e);
+        }
+        catch (...)
+        {
+            LogCaughtUnknownException(this->m_pApp, L"DispatchRecordReservationsToEdcb/Thread");
+        }
+        // threadGuardがedcbDispatchRunningを戻す
     });
+    runningGuard.flag = nullptr; // 所有権はスレッド側へ移った
 }
 
 void CDataBroadcastingWV2::CheckReservations()
@@ -2692,17 +2879,26 @@ void CDataBroadcastingWV2::CheckReservations()
     {
         return;
     }
-    SyncProxySettingsFromIni(this->proxySession.get(), CaptureBaseUserAgent(this->webView.get()),
-        [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
-        [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
-    this->LoadReservations();
+    // 前段は個別分離し、どれが失敗してもdue判定は独立に実行する
+    RunGuarded(this->m_pApp, L"CheckReservations/SyncProxySettings", [this]() {
+        SyncProxySettingsFromIni(this->proxySession.get(), CaptureBaseUserAgent(this->webView.get()),
+            [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
+            [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
+    });
+    RunGuarded(this->m_pApp, L"CheckReservations/LoadReservations", [this]() {
+        this->LoadReservations();
+    });
     // 実行判定の前に、EPG側で開始・長さが変わった既存予約を追随させる。
     // 時刻指定予約 (timed) は時刻そのものが指定なので追随対象外で、
     // 従来どおり開始時刻で実行される。
-    this->FollowReservationChanges();
+    RunGuarded(this->m_pApp, L"CheckReservations/FollowReservationChanges", [this]() {
+        this->FollowReservationChanges();
+    });
     // 録画予約は開始を待たず、確定した時点でEDCBへ渡す。
     // シリーズ予約も次回が確定するたびにここで渡される。
-    this->DispatchRecordReservationsToEdcb();
+    RunGuarded(this->m_pApp, L"CheckReservations/DispatchRecordReservationsToEdcb", [this]() {
+        this->DispatchRecordReservationsToEdcb();
+    });
     auto now = UnixMillisNow();
     std::vector<nlohmann::json> due;
     bool changed = false;
@@ -2746,9 +2942,13 @@ void CDataBroadcastingWV2::CheckReservations()
     {
         this->SaveReservations();
     }
-    bool edcbBackend = this->RecordingBackendIsEdcb();
+    bool edcbBackend = true; // 判定失敗時も内部録画へ勝手に切り替えない
+    RunGuarded(this->m_pApp, L"CheckReservations/RecordingBackendIsEdcb", [this, &edcbBackend]() {
+        edcbBackend = this->RecordingBackendIsEdcb();
+    });
     for (auto&& r : due)
     {
+      RunGuarded(this->m_pApp, L"CheckReservations/Due", [this, &r, edcbBackend]() {
         bool isRecord = r.value("kind", std::string()) == "record";
         if (isRecord && edcbBackend)
         {
@@ -2757,7 +2957,7 @@ void CDataBroadcastingWV2::CheckReservations()
                 && r.value("edcbDispatchKey", std::string()) == ReservationEdcbKey(r);
             if (dispatched)
             {
-                continue;
+                return;
             }
             if (!this->EdcbFallbackToInternal())
             {
@@ -2767,7 +2967,7 @@ void CDataBroadcastingWV2::CheckReservations()
                         + (error.empty() ? std::wstring()
                             : L" / " + utf8StrToWString(error.c_str()))).c_str(),
                     TVTest::LOG_TYPE_ERROR);
-                continue;
+                return;
             }
             this->m_pApp->AddLog(
                 L"録画予約をEDCBへ渡せなかったため、ini指定により内部録画で代替します。",
@@ -2806,6 +3006,7 @@ void CDataBroadcastingWV2::CheckReservations()
                 }
             }
         }
+      });
     }
     }
     catch (const std::exception& e)
@@ -2851,6 +3052,7 @@ void CDataBroadcastingWV2::ApplyCaptionAudioMode()
     bool definitive = false;
     if (auto* event = this->m_pApp->GetCurrentEpgEventInfo(0, false))
     {
+      RunGuarded(this->m_pApp, L"ApplyCaptionAudioMode/EpgEvent", [this, event, &applied, &definitive, &mode]() {
         definitive = true;
         const TVTest::EpgEventAudioInfo* mainAudio = nullptr;
         const TVTest::EpgEventAudioInfo* subAudio = nullptr;
@@ -2929,6 +3131,7 @@ void CDataBroadcastingWV2::ApplyCaptionAudioMode()
                 select(mainAudio, TVTest::DUAL_MONO_CHANNEL_INVALID);
             }
         }
+      });
         this->m_pApp->FreeEpgEventInfo(event);
     }
     if (!applied)
@@ -3534,7 +3737,7 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
     {
         return;
     }
-    this->lastSnapshotTick = tick;
+    // lastSnapshotTickは更新成功後に立てる (失敗時は次回再試行)
 
     nlohmann::json snapshot = nlohmann::json::object();
     snapshot["serviceName"] = wstrArrayToUTF8String(this->currentService.szServiceName);
@@ -3661,15 +3864,17 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
         query.EventID = info.EventID;
         if (auto* event = this->m_pApp->GetEpgEventInfo(&query))
         {
-            if (event->ContentListLength > 0 && event->ContentList)
-            {
-                int genre = event->ContentList[0].ContentNibbleLevel1;
-                program["genreLevel1"] = genre;
-                program["genreName"] = kGenreTable[genre & 0x0f].name;
-                program["genreColor"] = kGenreTable[genre & 0x0f].color;
-            }
-            AddEpgDetail(program, event);
-            program["subtitleAvailable"] = this->currentService.SubtitlePID != 0;
+            RunGuarded(this->m_pApp, L"RefreshReceiverSnapshot/EpgEvent", [this, &program, event]() {
+                if (event->ContentListLength > 0 && event->ContentList)
+                {
+                    int genre = event->ContentList[0].ContentNibbleLevel1;
+                    program["genreLevel1"] = genre;
+                    program["genreName"] = kGenreTable[genre & 0x0f].name;
+                    program["genreColor"] = kGenreTable[genre & 0x0f].color;
+                }
+                AddEpgDetail(program, event);
+                program["subtitleAvailable"] = this->currentService.SubtitlePID != 0;
+            });
             this->m_pApp->FreeEpgEventInfo(event);
         }
         return program;
@@ -3681,13 +3886,12 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
         std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
         this->receiverSnapshot = snapshot;
     }
+    this->lastSnapshotTick = tick;
 
     // 番組検索用に現在サービスのEPGをキャッシュする (60秒ごと／選局時)
     if (forceEpgCache || tick - this->lastEpgCacheTick >= 60000
         || this->lastEpgCacheServiceId != (int)this->currentService.ServiceID)
     {
-        this->lastEpgCacheTick = tick;
-        this->lastEpgCacheServiceId = (int)this->currentService.ServiceID;
         TVTest::EpgEventList list = {};
         list.NetworkID = this->currentChannel.NetworkID;
         list.TransportStreamID = this->currentChannel.TransportStreamID;
@@ -3695,6 +3899,7 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
         nlohmann::json cache = nlohmann::json::array();
         if (this->m_pApp->GetEpgEventList(&list))
         {
+          RunGuarded(this->m_pApp, L"RefreshReceiverSnapshot/EpgEventList", [this, &list, &cache, &snapshot]() {
             for (int i = 0; i < list.NumEvents && cache.size() < 2000; i++)
             {
                 auto* event = list.EventList ? list.EventList[i] : nullptr;
@@ -3722,10 +3927,13 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
                 AddEpgDetail(item, event);
                 cache.push_back(item);
             }
+          });
             this->m_pApp->FreeEpgEventList(&list);
+            std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
+            this->epgCache = cache;
+            this->lastEpgCacheTick = tick;
+            this->lastEpgCacheServiceId = (int)this->currentService.ServiceID;
         }
-        std::lock_guard<std::mutex> lock(this->receiverSnapshotMutex);
-        this->epgCache = cache;
     }
     }
     catch (const std::exception& e)
@@ -3755,7 +3963,7 @@ void CDataBroadcastingWV2::FollowReservationChanges()
     {
         return;
     }
-    this->lastReservationFollowTick = tick;
+    // lastReservationFollowTickは処理完了後に立てる (失敗時は再試行)
     this->LoadReservations();
     nlohmann::json snapshot;
     {
@@ -3764,6 +3972,7 @@ void CDataBroadcastingWV2::FollowReservationChanges()
     }
     if (!snapshot.is_array() || snapshot.empty())
     {
+        this->lastReservationFollowTick = tick;
         return;
     }
     // EPG問い合わせが空振りした場合の材料 (現在サービスのキャッシュ)。
@@ -3808,11 +4017,13 @@ void CDataBroadcastingWV2::FollowReservationChanges()
         query.EventID = (WORD)eventId;
         if (auto* event = this->m_pApp->GetEpgEventInfo(&query))
         {
-            if ((long long)event->EventID == eventId)
-            {
-                epgStart = EpgTimeToUnixMillis(event->StartTime);
-                epgDuration = (long long)event->Duration;
-            }
+            RunGuarded(this->m_pApp, L"FollowReservationChanges/EpgEvent", [this, event, eventId, &epgStart, &epgDuration]() {
+                if ((long long)event->EventID == eventId)
+                {
+                    epgStart = EpgTimeToUnixMillis(event->StartTime);
+                    epgDuration = (long long)event->Duration;
+                }
+            });
             this->m_pApp->FreeEpgEventInfo(event);
         }
         if (epgStart <= 0
@@ -3884,6 +4095,7 @@ void CDataBroadcastingWV2::FollowReservationChanges()
     }
     if (updates.empty())
     {
+        this->lastReservationFollowTick = tick;
         return;
     }
     bool changed = false;
@@ -3920,6 +4132,7 @@ void CDataBroadcastingWV2::FollowReservationChanges()
         this->SaveReservations();
         this->m_pApp->AddLog(L"予約の開始・長さをEPGの変更に追随させました。", TVTest::LOG_TYPE_INFORMATION);
     }
+    this->lastReservationFollowTick = tick;
 }
 
 nlohmann::json CDataBroadcastingWV2::ReceiverSnapshot()
@@ -3985,23 +4198,27 @@ void CDataBroadcastingWV2::LoadViewingHistory()
     {
         return;
     }
-    this->viewingHistoryLoaded = true;
     nlohmann::json json;
     bool existed = false;
-    if (this->ReadJsonFileWithCorruptBackup(
-            std::filesystem::path(this->baseDirectory) / L"viewing-history.json", json, existed)
-        && json.is_array())
+    if (!this->ReadJsonFileWithCorruptBackup(
+            std::filesystem::path(this->baseDirectory) / L"viewing-history.json", json, existed))
     {
-        this->viewingHistory = nlohmann::json::array();
+        return;
+    }
+    nlohmann::json loaded = nlohmann::json::array();
+    if (json.is_array())
+    {
         for (auto&& entry : json)
         {
             if (entry.is_object() && entry.contains("serviceId")
-                && this->viewingHistory.size() < 50)
+                && loaded.size() < 50)
             {
-                this->viewingHistory.push_back(entry);
+                loaded.push_back(entry);
             }
         }
     }
+    this->viewingHistory = loaded;
+    this->viewingHistoryLoaded = true;
 }
 
 void CDataBroadcastingWV2::SaveViewingHistory()
@@ -4155,35 +4372,46 @@ void CDataBroadcastingWV2::ShowProgramCard(
     query.ServiceID = program.ServiceID;
     query.Type = TVTest::EPG_EVENT_QUERY_EVENTID;
     query.EventID = program.EventID;
-    if (auto* event = this->m_pApp->GetEpgEventInfo(&query))
-    {
-        title = event->pszEventName ? wstrToUTF8String(event->pszEventName) : "";
-        text = event->pszEventText ? wstrToUTF8String(event->pszEventText) : "";
-        if (event->ContentListLength > 0 && event->ContentList)
+    // 詳細取得が失敗しても選局・有効化・dボタンは進める
+    RunGuarded(this->m_pApp, L"ShowProgramCard/EpgDetail", [this, &query, &title, &text, &genreName, &genreColor, &detail, sameService]() {
+        if (auto* event = this->m_pApp->GetEpgEventInfo(&query))
         {
-            int genre = event->ContentList[0].ContentNibbleLevel1 & 0x0f;
-            genreName = kGenreTable[genre].name;
-            genreColor = kGenreTable[genre].color;
-            detail["genreLevel1"] = genre;
+            RunGuarded(this->m_pApp, L"ShowProgramCard/EpgEvent", [this, event, &title, &text, &genreName, &genreColor, &detail, sameService]() {
+                title = event->pszEventName ? wstrToUTF8String(event->pszEventName) : "";
+                text = event->pszEventText ? wstrToUTF8String(event->pszEventText) : "";
+                if (event->ContentListLength > 0 && event->ContentList)
+                {
+                    int genre = event->ContentList[0].ContentNibbleLevel1 & 0x0f;
+                    genreName = kGenreTable[genre].name;
+                    genreColor = kGenreTable[genre].color;
+                    detail["genreLevel1"] = genre;
+                }
+                AddEpgDetail(detail, event);
+                detail["subtitleAvailable"] = sameService && this->currentService.SubtitlePID != 0;
+            });
+            this->m_pApp->FreeEpgEventInfo(event);
         }
-        AddEpgDetail(detail, event);
-        detail["subtitleAvailable"] = sameService && this->currentService.SubtitlePID != 0;
-        this->m_pApp->FreeEpgEventInfo(event);
-    }
+    });
 
-    if (tuneToDataBroadcasting && !sameService)
-    {
-        this->TuneToService(program.NetworkID, program.TransportStreamID, program.ServiceID);
-    }
-    if (!this->m_pApp->IsPluginEnabled())
-    {
-        this->m_pApp->EnablePlugin(true);
-    }
-    if (onAir && (sameService || tuneToDataBroadcasting))
-    {
-        // 連動データ放送を開く
-        this->OnCommand(IDC_KEY_D);
-    }
+    RunGuarded(this->m_pApp, L"ShowProgramCard/TuneToService", [this, &program, tuneToDataBroadcasting, sameService]() {
+        if (tuneToDataBroadcasting && !sameService)
+        {
+            this->TuneToService(program.NetworkID, program.TransportStreamID, program.ServiceID);
+        }
+    });
+    RunGuarded(this->m_pApp, L"ShowProgramCard/EnablePlugin", [this]() {
+        if (!this->m_pApp->IsPluginEnabled())
+        {
+            this->m_pApp->EnablePlugin(true);
+        }
+    });
+    RunGuarded(this->m_pApp, L"ShowProgramCard/DataButton", [this, onAir, sameService, tuneToDataBroadcasting]() {
+        if (onAir && (sameService || tuneToDataBroadcasting))
+        {
+            // 連動データ放送を開く
+            this->OnCommand(IDC_KEY_D);
+        }
+    });
     if (!this->webView)
     {
         // 有効化直後はWebView生成が間に合わないことがある。その場合は
@@ -4212,14 +4440,24 @@ void CDataBroadcastingWV2::ShowProgramCard(
         { "genreColor", genreColor },
         { "timeRange", FormatClockJst(startMs) + "–" + FormatClockJst(endMs) },
         { "note", note },
-        { "links", this->StreamingLinksJson(title) },
+        { "links", nlohmann::json::array() },
         { "program", detail },
-        { "logoDataUrl", sameService
-              ? LogoDataUrl(this->m_pApp, program.NetworkID, program.ServiceID)
-              : std::string() },
-        { "recommendations", this->RecommendationsJson(5) },
+        { "logoDataUrl", std::string() },
+        { "recommendations", nlohmann::json::array() },
         { "timeoutMs", 15000 },
     };
+    RunGuarded(this->m_pApp, L"ShowProgramCard/StreamingLinks", [this, &msg, &title]() {
+        msg["links"] = this->StreamingLinksJson(title);
+    });
+    RunGuarded(this->m_pApp, L"ShowProgramCard/Logo", [this, &msg, &program, sameService]() {
+        if (sameService)
+        {
+            msg["logoDataUrl"] = LogoDataUrl(this->m_pApp, program.NetworkID, program.ServiceID);
+        }
+    });
+    RunGuarded(this->m_pApp, L"ShowProgramCard/Recommendations", [this, &msg]() {
+        msg["recommendations"] = this->RecommendationsJson(5);
+    });
     auto wjson = utf8StrToWString(SafeJsonDump(msg).c_str());
     this->webView->PostWebMessageAsJson(wjson.c_str());
     }
@@ -5084,6 +5322,7 @@ void CDataBroadcastingWV2::ProcessCompanionQueue()
     }
     for (auto&& message : queue)
     {
+      RunGuarded(this->m_pApp, L"ProcessCompanionQueue/Message", [this, &message]() {
         auto type = message.value("type", std::string());
         if (type == "launch")
         {
@@ -5127,6 +5366,7 @@ void CDataBroadcastingWV2::ProcessCompanionQueue()
             // その他のメッセージはHTML5アプリケーションへ渡す
             this->PostToHtml5({ { "type", "companionMessage" }, { "data", message } });
         }
+      });
     }
 }
 
@@ -5151,6 +5391,28 @@ void CDataBroadcastingWV2::BroadcastCompanion(const nlohmann::json& message)
 
 void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string token)
 {
+    // どの経路・例外でもソケットとクライアント一覧を後始末する
+    struct CompanionClientGuard
+    {
+        CDataBroadcastingWV2* self;
+        SOCKET client;
+        bool registered = false;
+        ~CompanionClientGuard()
+        {
+            if (registered)
+            {
+                std::lock_guard<std::mutex> lock(self->companionClientsMutex);
+                self->companionClients.erase(
+                    std::remove(self->companionClients.begin(), self->companionClients.end(), client),
+                    self->companionClients.end());
+            }
+            shutdown(client, SD_BOTH);
+            closesocket(client);
+        }
+    };
+    CompanionClientGuard clientGuard{ this, client };
+    try
+    {
     std::string request;
     char buffer[8192];
     size_t headerEnd = std::string::npos;
@@ -5159,14 +5421,12 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         int received = recv(client, buffer, sizeof(buffer), 0);
         if (received <= 0)
         {
-            closesocket(client);
             return;
         }
         request.append(buffer, (size_t)received);
     }
     if (headerEnd == std::string::npos)
     {
-        closesocket(client);
         return;
     }
     auto head = request.substr(0, headerEnd);
@@ -5241,7 +5501,6 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         if (authorization != "Bearer " + token && headerToken != token)
         {
             SendAll(client, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            closesocket(client);
             return;
         }
     }
@@ -5252,7 +5511,6 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
     }
     if (contentLength > 1024 * 1024)
     {
-        closesocket(client);
         return;
     }
     while (body.size() < contentLength)
@@ -5260,7 +5518,6 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         int received = recv(client, buffer, (int)std::min(sizeof(buffer), contentLength - body.size()), 0);
         if (received <= 0)
         {
-            closesocket(client);
             return;
         }
         body.append(buffer, (size_t)received);
@@ -5675,6 +5932,7 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
         {
             std::lock_guard<std::mutex> lock(this->companionClientsMutex);
             this->companionClients.push_back(client);
+            clientGuard.registered = true;
         }
         {
             std::lock_guard<std::mutex> lock(this->companionSendMutex);
@@ -5793,19 +6051,22 @@ void CDataBroadcastingWV2::HandleCompanionClient(SOCKET client, std::string toke
                 }
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(this->companionClientsMutex);
-            this->companionClients.erase(
-                std::remove(this->companionClients.begin(), this->companionClients.end(), client),
-                this->companionClients.end());
-        }
+        // 一覧からの除去はclientGuardが行う
     }
     else
     {
         SendAll(client, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
-    shutdown(client, SD_BOTH);
-    closesocket(client);
+    }
+    catch (const std::exception& e)
+    {
+        LogCaughtException(this->m_pApp, L"HandleCompanionClient", e);
+    }
+    catch (...)
+    {
+        LogCaughtUnknownException(this->m_pApp, L"HandleCompanionClient");
+    }
+    // ソケット後始末はclientGuardが行う
 }
 
 void CDataBroadcastingWV2::CompanionLoop(int port, std::string bindAddress, std::string token)
@@ -5813,12 +6074,14 @@ void CDataBroadcastingWV2::CompanionLoop(int port, std::string bindAddress, std:
     WSADATA wsa = {};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
     {
+        this->companionRunning = false;
         return;
     }
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listener == INVALID_SOCKET)
     {
         WSACleanup();
+        this->companionRunning = false;
         return;
     }
     sockaddr_in address = {};
@@ -5828,14 +6091,17 @@ void CDataBroadcastingWV2::CompanionLoop(int port, std::string bindAddress, std:
     {
         closesocket(listener);
         WSACleanup();
+        this->companionRunning = false;
         return;
     }
     BOOL reuse = TRUE;
     setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
     if (bind(listener, (sockaddr*)&address, sizeof(address)) != 0 || listen(listener, 16) != 0)
     {
+        this->m_pApp->AddLog(L"外部端末連携の待ち受けを開始できませんでした。", TVTest::LOG_TYPE_ERROR);
         closesocket(listener);
         WSACleanup();
+        this->companionRunning = false;
         return;
     }
     this->companionListenSocket = listener;
@@ -5856,10 +6122,23 @@ void CDataBroadcastingWV2::CompanionLoop(int port, std::string bindAddress, std:
         }
         DWORD receiveTimeout = 5000;
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&receiveTimeout, sizeof(receiveTimeout));
-        std::lock_guard<std::mutex> lock(this->companionClientsMutex);
-        this->companionClientThreads.emplace_back([this, client, token]() {
-            this->HandleCompanionClient(client, token);
-        });
+        try
+        {
+            std::lock_guard<std::mutex> lock(this->companionClientsMutex);
+            this->companionClientThreads.emplace_back([this, client, token]() {
+                this->HandleCompanionClient(client, token);
+            });
+        }
+        catch (const std::exception& e)
+        {
+            LogCaughtException(this->m_pApp, L"CompanionLoop/ClientThread", e);
+            closesocket(client);
+        }
+        catch (...)
+        {
+            LogCaughtUnknownException(this->m_pApp, L"CompanionLoop/ClientThread");
+            closesocket(client);
+        }
     }
     closesocket(listener);
     this->companionListenSocket = INVALID_SOCKET;
@@ -5916,7 +6195,15 @@ void CDataBroadcastingWV2::CompanionDiscoveryLoop(int port, std::string advertis
             {
                 continue;
             }
-            std::string usn = "uuid:" + this->GetOrCreateCompanionUdn()
+            std::string udn;
+            RunGuarded(this->m_pApp, L"CompanionDiscoveryLoop/Udn", [this, &udn]() {
+                udn = this->GetOrCreateCompanionUdn();
+            });
+            if (udn.empty())
+            {
+                continue;
+            }
+            std::string usn = "uuid:" + udn
                 + "::urn:dial-multiscreen-org:service:dial:1";
             std::string location = "http://" + advertiseAddress + ":" + std::to_string(port)
                 + "/companion/description.xml";
@@ -5975,6 +6262,8 @@ void CDataBroadcastingWV2::StartCompanion()
         return;
     }
     this->companionRunning = true;
+    try
+    {
     this->companionThread = std::thread([this, port, bindAddress, token]() {
         this->CompanionLoop(port, bindAddress, token);
     });
@@ -5986,45 +6275,76 @@ void CDataBroadcastingWV2::StartCompanion()
             this->CompanionDiscoveryLoop(port, advertise);
         });
     }
+    }
+    catch (const std::exception& e)
+    {
+        LogCaughtException(this->m_pApp, L"StartCompanion", e);
+        this->companionRunning = false;
+        if (this->companionThread.joinable())
+        {
+            this->companionThread.join();
+        }
+        if (this->companionDiscoveryThread.joinable())
+        {
+            this->companionDiscoveryThread.join();
+        }
+    }
+    catch (...)
+    {
+        LogCaughtUnknownException(this->m_pApp, L"StartCompanion");
+        this->companionRunning = false;
+        if (this->companionThread.joinable())
+        {
+            this->companionThread.join();
+        }
+        if (this->companionDiscoveryThread.joinable())
+        {
+            this->companionDiscoveryThread.join();
+        }
+    }
 }
-
 void CDataBroadcastingWV2::StopCompanion()
 {
-    if (!this->companionRunning.exchange(false))
-    {
-        return;
-    }
-    if (this->companionThread.joinable())
-    {
-        this->companionThread.join();
-    }
-    if (this->companionDiscoveryThread.joinable())
-    {
-        this->companionDiscoveryThread.join();
-    }
+    // 再呼び出しでも後始末が進むよう、running=falseでも早期returnしない。
+    // 各段階を分離し、join失敗等で後段を飛ばさない。
+    this->companionRunning = false;
+    RunGuarded(this->m_pApp, L"StopCompanion/JoinThread", [this]() {
+        if (this->companionThread.joinable())
+        {
+            this->companionThread.join();
+        }
+    });
+    RunGuarded(this->m_pApp, L"StopCompanion/JoinDiscoveryThread", [this]() {
+        if (this->companionDiscoveryThread.joinable())
+        {
+            this->companionDiscoveryThread.join();
+        }
+    });
     std::vector<SOCKET> clients;
-    {
+    RunGuarded(this->m_pApp, L"StopCompanion/SnapshotClients", [this, &clients]() {
         std::lock_guard<std::mutex> lock(this->companionClientsMutex);
         clients = this->companionClients;
-    }
+    });
     for (auto client : clients)
     {
         shutdown(client, SD_BOTH);
     }
     std::vector<std::thread> threads;
-    {
+    RunGuarded(this->m_pApp, L"StopCompanion/SwapClientThreads", [this, &threads]() {
         std::lock_guard<std::mutex> lock(this->companionClientsMutex);
         threads.swap(this->companionClientThreads);
-    }
+    });
     for (auto&& thread : threads)
     {
-        if (thread.joinable())
-        {
-            thread.join();
-        }
+        RunGuarded(this->m_pApp, L"StopCompanion/JoinClientThread", [&thread]() {
+            if (thread.joinable())
+            {
+                thread.join();
+            }
+        });
     }
-    {
+    RunGuarded(this->m_pApp, L"StopCompanion/ClearClients", [this]() {
         std::lock_guard<std::mutex> lock(this->companionClientsMutex);
         this->companionClients.clear();
-    }
+    });
 }
