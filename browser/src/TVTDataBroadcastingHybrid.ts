@@ -21,6 +21,48 @@ function postMessage(message: FromWebViewMessage): void {
     window.chrome.webview.postMessage(message);
 }
 
+// 初期化途中の例外でメッセージを取りこぼさないよう、リスナは
+// 最初に登録して初期化完了までキューに溜める。
+type WebViewMessageHandler = (data: ToWebViewMessage, reply: (data: FromWebViewMessage) => void) => void;
+let webViewMessageHandler: WebViewMessageHandler | null = null;
+const pendingWebViewMessages: ToWebViewMessage[] = [];
+function dispatchWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessage) => void): void {
+    if (webViewMessageHandler == null) {
+        if (pendingWebViewMessages.length < 10000) {
+            pendingWebViewMessages.push(data);
+        }
+        return;
+    }
+    try {
+        webViewMessageHandler(data, reply);
+    } catch (e) {
+        console.error("webview message handler failed", e);
+    }
+}
+try {
+    window.chrome.webview.addEventListener("message", (ev: any) =>
+        dispatchWebViewMessage(ev.data as ToWebViewMessage, window.chrome.webview.postMessage));
+} catch (e) {
+    console.error("webview listener registration failed", e);
+}
+// 付随初期化 (字幕・オーバーレイ・AudioContext・設定) の失敗で
+// 本体初期化とリスナ到達を止めないための分離ヘルパー。
+function safeInit<T>(name: string, init: () => T, fallback: T): T {
+    try {
+        return init();
+    } catch (e) {
+        console.error(`init failed: ${name}`, e);
+        return fallback;
+    }
+}
+function safeRun(name: string, run: () => void): void {
+    try {
+        run();
+    } catch (e) {
+        console.error(`failed: ${name}`, e);
+    }
+}
+
 export class StatusBarIndicator implements Indicator {
     private readonly receivingStatusElement: HTMLElement;
     private readonly networkingStatusElement: HTMLElement;
@@ -98,29 +140,37 @@ const roundGothic: BMLBrowserFontFace = { source: fontSources.roundGothic };
 const boldRoundGothic: BMLBrowserFontFace = { source: fontSources.boldRoundGothic };
 const squareGothic: BMLBrowserFontFace = { source: fontSources.squareGothic };
 // 字幕などメインドキュメント側でも同じローカルフォントを使えるよう@font-faceを登録する
-const localFontStyle = document.createElement("style");
-localFontStyle.textContent = localFontFaceCss("dist/", fontAssignmentMode);
-document.head.append(localFontStyle);
+safeRun("localFontStyle", () => {
+    const localFontStyle = document.createElement("style");
+    localFontStyle.textContent = localFontFaceCss("dist/", fontAssignmentMode);
+    document.head.append(localFontStyle);
+});
 const ccContainer = browserElement.querySelector(".arib-video-cc-container") as HTMLElement;
 ccContainer.classList.add("arib-caption-overlay");
 ccContainer.setAttribute("data-caption-overlay", "");
-const player = new CaptionPlayer(document.createElement("video"), ccContainer, activeFontStacks.roundGothic);
+const player: CaptionPlayer = safeInit("CaptionPlayer",
+    () => new CaptionPlayer(document.createElement("video"), ccContainer, activeFontStacks.roundGothic),
+    {
+        setCaptionSettings() { }, setAccessibilitySettings() { },
+        setPRAAudioNode() { }, push() { }, updateTime() { },
+        showCC() { }, hideCC() { },
+    } as unknown as CaptionPlayer);
 
-let captionSettings: CaptionSettings = resolveCaptionSettings({
+let captionSettings: CaptionSettings = safeInit("captionSettings", () => resolveCaptionSettings({
     language: params.get("captionLanguage"),
     audioMode: params.get("captionAudioMode"),
-});
-let accessibilitySettings: AccessibilitySettings = resolveAccessibilitySettings({
+}), resolveCaptionSettings({}));
+let accessibilitySettings: AccessibilitySettings = safeInit("accessibilitySettings", () => resolveAccessibilitySettings({
     captionScale: params.get("accessibilityCaptionScale"),
     highContrast: params.get("accessibilityHighContrast"),
     audioGuide: params.get("audioGuide"),
-});
-let epgUserAgent = buildEpgUserAgent({
+}), resolveAccessibilitySettings({}));
+let epgUserAgent = safeInit("epgUserAgent", () => buildEpgUserAgent({
     override: params.get("epgUserAgent"),
     makerId: params.get("makerId"),
     modelName: params.get("modelName"),
     browserVersion: params.get("browserVersion"),
-});
+}), "");
 const accessibilityStyle = document.createElement("style");
 document.head.append(accessibilityStyle);
 
@@ -130,7 +180,7 @@ function applyReceiverSettings(input: Record<string, unknown>) {
             language: input.captionLanguage ?? captionSettings.language,
             audioMode: input.captionAudioMode ?? captionSettings.audioMode,
         });
-        player.setCaptionSettings(captionSettings);
+        safeRun("player.setCaptionSettings", () => player.setCaptionSettings(captionSettings));
     }
     if (input.accessibilityCaptionScale != null
         || input.accessibilityHighContrast != null || input.audioGuide != null) {
@@ -139,20 +189,22 @@ function applyReceiverSettings(input: Record<string, unknown>) {
             highContrast: input.accessibilityHighContrast ?? accessibilitySettings.highContrast,
             audioGuide: input.audioGuide ?? accessibilitySettings.audioGuide,
         });
-        player.setAccessibilitySettings(accessibilitySettings);
-        accessibilityStyle.textContent = accessibilityCss(accessibilitySettings);
+        safeRun("player.setAccessibilitySettings", () => player.setAccessibilitySettings(accessibilitySettings));
+        safeRun("accessibilityCss", () => {
+            accessibilityStyle.textContent = accessibilityCss(accessibilitySettings);
+        });
     }
     if (typeof input.epgUserAgent === "string" && input.epgUserAgent.trim() !== "") {
         epgUserAgent = input.epgUserAgent.trim();
     }
 }
-applyReceiverSettings({
+safeRun("applyReceiverSettings(initial)", () => applyReceiverSettings({
     captionLanguage: captionSettings.language,
     captionAudioMode: captionSettings.audioMode,
     accessibilityCaptionScale: accessibilitySettings.captionScale,
     accessibilityHighContrast: accessibilitySettings.highContrast,
     audioGuide: accessibilitySettings.audioGuide,
-});
+}));
 // リモコン
 const remoteControl = new StatusBarIndicator(browserElement.querySelector(".remote-control-receiving-status")!, browserElement.querySelector(".remote-control-networking-status")!);
 
@@ -161,10 +213,12 @@ remoteControlStatusContainer.style.visibility = "hidden";
 
 const ccStatus = document.getElementById("cc-status")!;
 
-const ccStatusAnimation = ccStatus.animate([{ visibility: "hidden", offset: 1 }], {
-    duration: 2000,
-    fill: "forwards",
-});
+const ccStatusAnimation: Animation = safeInit("ccStatusAnimation",
+    () => ccStatus.animate([{ visibility: "hidden", offset: 1 }], {
+        duration: 2000,
+        fill: "forwards",
+    }),
+    { cancel() { }, play() { } } as unknown as Animation);
 
 // チャンネルバナー／番組案内カードのオーバーレイ。
 // 選局時や番組表からの案内表示で使う。一定時間で自動的に消える。
@@ -177,7 +231,7 @@ infoOverlay.style.cssText = [
     "padding:16px 20px", "font-size:28px", "line-height:1.45",
     "display:none", "pointer-events:none", "box-shadow:0 4px 24px rgba(0,0,0,0.5)",
 ].join(";");
-document.body.append(infoOverlay);
+safeRun("infoOverlay append", () => document.body.append(infoOverlay));
 let infoOverlayTimer: number | undefined;
 
 function hideInfoOverlay() {
@@ -191,10 +245,11 @@ function hideInfoOverlay() {
 
 function showInfoOverlay(build: (root: HTMLElement) => void, timeoutMs: number) {
     hideInfoOverlay();
-    build(infoOverlay);
+    safeRun("showInfoOverlay build", () => build(infoOverlay));
     infoOverlay.style.display = "";
     if (accessibilitySettings.audioGuide) {
-        speakText(convertAribGaiji(infoOverlay.textContent ?? ""), { interrupt: true });
+        safeRun("speakText", () =>
+            speakText(convertAribGaiji(infoOverlay.textContent ?? ""), { interrupt: true }));
     }
     infoOverlay.style.pointerEvents = "auto";
     infoOverlayTimer = window.setTimeout(hideInfoOverlay, timeoutMs);
@@ -375,11 +430,14 @@ const apiIP: IP = {
     },
 };
 
-const audioContext = new AudioContext();
-const gainNode = audioContext.createGain();
-gainNode.connect(audioContext.destination);
+const gainNode: GainNode = safeInit("AudioContext", () => {
+    const audioContext = new AudioContext();
+    const node = audioContext.createGain();
+    node.connect(audioContext.destination);
+    return node;
+}, { gain: { value: 1 }, connect() { } } as unknown as GainNode);
 
-player.setPRAAudioNode(gainNode);
+safeRun("player.setPRAAudioNode", () => player.setPRAAudioNode(gainNode));
 
 let changeCallback: ((value: string) => void) | undefined;
 
@@ -1038,7 +1096,7 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         tsStream.push(Uint8Array.from(ts));
         const curPCR = pcr;
         if (prevPCR !== curPCR && curPCR != null) {
-            player.updateTime(curPCR - 450);
+            safeRun("player.updateTime", () => player.updateTime(curPCR - 450));
         }
     } else if (data.type === "streamBase64") {
         if (!oneSegLaunched && cProfile) {
@@ -1049,16 +1107,21 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         tsStream.push(fromBase64(ts));
         const curPCR = pcr;
         if (prevPCR !== curPCR && curPCR != null) {
-            player.updateTime(curPCR - 450);
+            safeRun("player.updateTime", () => player.updateTime(curPCR - 450));
         }
     } else if (data.type === "key") {
-        hideInfoOverlay();
+        safeRun("hideInfoOverlay", hideInfoOverlay);
         remoteControlStatusContainer.style.visibility = "visible";
-        bmlBrowser.content.processKeyDown(data.keyCode);
-        bmlBrowser.content.processKeyUp(data.keyCode);
+        try {
+            bmlBrowser.content.processKeyDown(data.keyCode);
+        } finally {
+            // keyDownで例外が出てもkeyUpは必ず送る
+            safeRun("processKeyUp", () => bmlBrowser.content.processKeyUp(data.keyCode));
+        }
         remoteControlStatusTimeout = performance.now() + remoteControlStatusTimeoutMillis;
     } else if (data.type === "caption") {
-        applyReceiverSettings(data as Record<string, unknown>);
+        safeRun("applyReceiverSettings(caption)", () =>
+            applyReceiverSettings(data as Record<string, unknown>));
         if (data.enable) {
             if (data.showIndicator) {
                 ccStatus.style.display = "";
@@ -1129,17 +1192,20 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         if (data.deviceIdentifiers != null) {
             deviceIdentifiers = data.deviceIdentifiers;
         }
-        applyReceiverSettings(data as Record<string, unknown>);
-        if (data.programs != null && data.reservationFollowChanges !== false) {
-            const followed = followReservationChanges(loadReservations(), data.programs, {
-                nowMs: Date.now(),
-            });
-            if (followed.changed) {
-                saveReservations(followed.reservations);
+        safeRun("applyReceiverSettings(html5Config)", () =>
+            applyReceiverSettings(data as Record<string, unknown>));
+        safeRun("followReservationChanges", () => {
+            if (data.programs != null && data.reservationFollowChanges !== false) {
+                const followed = followReservationChanges(loadReservations(), data.programs, {
+                    nowMs: Date.now(),
+                });
+                if (followed.changed) {
+                    saveReservations(followed.reservations);
+                }
             }
-        }
+        });
         // 設定が後から来た場合もAUTOSTART判定をやり直す
-        processBroadcastAIT();
+        safeRun("processBroadcastAIT", processBroadcastAIT);
     } else if (data.type === "html5Stopped") {
         // 手動終了: 同じAIT/URLでは自動再起動しない
         suppressBroadcastAutoStart();
@@ -1299,11 +1365,19 @@ function handleRPC(method: string, params: any): any {
     return null;
 }
 
-window.chrome.webview.addEventListener("message", (ev: any) => onWebViewMessage(ev.data as ToWebViewMessage, window.chrome.webview.postMessage));
+// 初期化完了。溜まったメッセージを順に処理する
+webViewMessageHandler = onWebViewMessage;
+for (const pending of pendingWebViewMessages.splice(0)) {
+    dispatchWebViewMessage(pending, window.chrome.webview.postMessage);
+}
 
 window.sendMessage = (data: ToWebViewMessage): FromWebViewMessage | null => {
     let result: FromWebViewMessage | null = null;
-    onWebViewMessage(data, (data) => result = data);
+    try {
+        onWebViewMessage(data, (data) => result = data);
+    } catch (e) {
+        console.error("sendMessage failed", e);
+    }
     return result;
 };
 
@@ -1329,8 +1403,8 @@ function onResized() {
     });
 }
 
-window.addEventListener("resize", onResized);
+window.addEventListener("resize", () => safeRun("onResized", onResized));
 
-onResized();
+safeRun("onResized(initial)", onResized);
 
 window.bmlBrowser = bmlBrowser;
