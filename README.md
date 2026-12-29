@@ -134,6 +134,8 @@ EnableHybridcast=1
 | `CardID` | カードIDのフォールバック（実カードが読めた場合は実カード優先） |
 | `ChannelBanner` | 1で選局時にチャンネルバナー（サービス名・番組名・時間帯・ジャンル・進捗・信号状態）を表示 |
 | `ChannelBannerTimeoutMs` | チャンネルバナーの表示時間（既定5000ms） |
+| `ReceiverSnapshot` | 0で受信機スナップショット（番組・信号・EPGキャッシュ）更新を無効化（既定1、切り分け用） |
+| `ReservationCheck` | 0で予約チェック（追随・EDCB渡し・実行判定）を無効化（既定1、切り分け用） |
 | `EpgDataButtonAction` | 番組表コマンドの動作。`info`（既定、案内カード表示。放送中の現在サービスではデータ放送も開く）／`tune`（選局してデータ放送を開く） |
 | `StreamingLinkTemplates` | 配信・検索リンクのテンプレート。`ラベル|https://example.invalid/search?q={title}` を `;` 区切りで複数指定可。https以外と `{title}` の無いものは無効 |
 | `RecordingDirectory` | 録画一覧表示の対象フォルダ（`.ts` / `.m2ts` / `.mp4` / `.mkv` を新しい順に表示。削除はしない） |
