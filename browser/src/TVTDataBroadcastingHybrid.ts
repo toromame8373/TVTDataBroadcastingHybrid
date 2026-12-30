@@ -450,6 +450,32 @@ const apiIP: IP = {
             return {};
         }
     },
+    // 以前は未実装で、web-bml側がnullを返し「接続なし」と判定され得た。
+    // プロキシ経由で宛先へ実際にHTTP取得を試み、応答があれば到達可能とする。
+    async confirmIPNetwork(destination, isICMP, timeoutMillis) {
+        const started = Date.now();
+        if (!(networkEnabled && !isRecord)) {
+            diagLog("confirmIPNetwork", `blocked networkEnabled=${networkEnabled} isRecord=${isRecord} destination=${diagStripUrl(destination)}`);
+            return { success: false, ipAddress: null, responseTimeMillis: null };
+        }
+        const target = /^https?:\/\//i.test(destination) ? destination : `https://${destination}/`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMillis || 4000));
+        try {
+            const res = await window.fetch("https://tvtdatabroadcastinghybrid-api.invalid/api/get/" + target, {
+                method: "GET",
+                signal: controller.signal,
+            });
+            const elapsed = Date.now() - started;
+            diagLog("confirmIPNetwork", `success status=${res.status} isICMP=${isICMP} elapsedMs=${elapsed} destination=${diagStripUrl(destination)}`);
+            return { success: true, ipAddress: null, responseTimeMillis: elapsed };
+        } catch (e) {
+            diagLog("confirmIPNetwork", `failed ${String(e)} isICMP=${isICMP} destination=${diagStripUrl(destination)}`);
+            return { success: false, ipAddress: null, responseTimeMillis: null };
+        } finally {
+            clearTimeout(timer);
+        }
+    },
 };
 
 const gainNode: GainNode = safeInit("AudioContext", () => {
