@@ -323,6 +323,35 @@ struct Audio
 };
 
 // Plugins/TVTDataBroadcastingHybrid.tvtp
+std::wstring utf8StrToWString(const char* s);
+
+// Html5Debug時のみ注入するJSコンソール/未捕捉例外の捕捉。
+// {type:"diagLog",text:...} をnativeへ送り、debug.logへ記録させる。
+static const wchar_t* DiagConsoleCaptureScript()
+{
+    return LR"JS(
+(() => {
+  if (window.__diagCaptureInstalled) return;
+  window.__diagCaptureInstalled = true;
+  const send = (level, args) => {
+    try {
+      const text = Array.from(args).map(a => {
+        try { return typeof a === "string" ? a : JSON.stringify(a); }
+        catch { return String(a); }
+      }).join(" ").slice(0, 1000);
+      window.chrome?.webview?.postMessage({ type: "diagLog", text: level + ": " + text });
+    } catch {}
+  };
+  for (const level of ["log", "info", "warn", "error"]) {
+    const orig = console[level]?.bind(console);
+    if (orig) console[level] = (...args) => { send(level, args); orig(...args); };
+  }
+  window.addEventListener("error", e => send("window.onerror", [e.message, e.filename, e.lineno]));
+  window.addEventListener("unhandledrejection", e => send("unhandledrejection", [String(e.reason)]));
+})();
+)JS";
+}
+
 class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventHandler
 {
     // Plugins/TVTDataBroadcastingHybrid.ini
@@ -361,18 +390,61 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     // SetWindowPosで動画ウィンドウを動かしたかどうか (戻す必要がある)
     bool videoWndMoved = false;
     bool ProbeRendererBasicVideo();
+    bool Html5DebugEnabled()
+    {
+        return this->GetIniItem(L"Html5Debug", 0) != 0;
+    }
+    // Html5Debug=1のときだけdebug.logへ1行記録する (日時付き)。
+    // 個人情報 (カードID・クエリ文字列等) は呼び出し側で除去すること。
     void Html5DebugLog(const wchar_t* text)
     {
-        if (!this->GetIniItem(L"Html5Debug", 0))
+        if (!this->Html5DebugEnabled())
         {
             return;
         }
+        static std::mutex logMutex;
+        std::lock_guard<std::mutex> lock(logMutex);
         FILE* f = nullptr;
         if (!_wfopen_s(&f, (std::filesystem::path(this->baseDirectory) / L"debug.log").c_str(), L"a, ccs=UTF-8") && f)
         {
-            fwprintf(f, L"%s\n", text);
+            SYSTEMTIME st = {};
+            GetLocalTime(&st);
+            fwprintf(f, L"%04d-%02d-%02d %02d:%02d:%02d.%03d %s\n",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, text);
             fclose(f);
         }
+    }
+    void DiagLog(const wchar_t* category, const std::wstring& text)
+    {
+        if (!this->Html5DebugEnabled())
+        {
+            return;
+        }
+        std::wstring line = L"[";
+        line += category;
+        line += L"] ";
+        // 改行を潰して1イベント1行に保つ
+        for (auto c : text)
+        {
+            line += (c == L'\r' || c == L'\n') ? L' ' : c;
+            if (line.size() > 2048)
+            {
+                line += L"...";
+                break;
+            }
+        }
+        this->Html5DebugLog(line.c_str());
+    }
+    // URLはクエリ・フラグメントを落として記録する (個人情報混入防止)
+    static std::wstring DiagStripUrl(const std::wstring& url)
+    {
+        auto pos = url.find_first_of(L"?#");
+        return pos == std::wstring::npos ? url : url.substr(0, pos);
+    }
+    static std::wstring DiagStripUrlUtf8(const std::string& url)
+    {
+        auto pos = url.find_first_of("?#");
+        return utf8StrToWString((pos == std::string::npos ? url : url.substr(0, pos)).c_str());
     }
     wil::com_ptr<IBaseFilter> vmr7Renderer;
     wil::com_ptr<IBaseFilter> vmr9Renderer;
@@ -1854,6 +1926,12 @@ void CDataBroadcastingWV2::InitWebView2()
                 {
                     proxyUrl = uri.get() + wcslen(post);
                 }
+                if (proxyUrl && !(this->proxySession && this->enableNetwork))
+                {
+                    this->DiagLog(L"network", L"BML proxy blocked proxySession=" + std::to_wstring(this->proxySession ? 1 : 0)
+                        + L" enableNetwork=" + std::to_wstring(this->enableNetwork ? 1 : 0)
+                        + L" url=" + DiagStripUrl(proxyUrl));
+                }
                 if (this->proxySession && proxyUrl && this->enableNetwork)
                 {
                     return this->Proxy(args, proxyUrl);
@@ -1882,6 +1960,11 @@ void CDataBroadcastingWV2::InitWebView2()
                 return S_OK;
             }).Get(), &token);
 
+            if (this->Html5DebugEnabled())
+            {
+                // JSコンソール/未捕捉例外をdebug.logへ (Html5Debug時のみ)
+                this->webView->AddScriptToExecuteOnDocumentCreated(DiagConsoleCaptureScript(), nullptr);
+            }
             this->webView->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
                 [this, hWebViewWnd](ICoreWebView2* webview, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                 try
@@ -1897,7 +1980,11 @@ void CDataBroadcastingWV2::InitWebView2()
                         return S_OK;
                     }
                     auto type = JsonFieldOr<std::string>(a, "type", std::string());
-                    if (type == "videoChanged")
+                    if (type == "diagLog")
+                    {
+                        this->DiagLog(L"bml-js", utf8StrToWString(JsonFieldOr<std::string>(a, "text", std::string()).c_str()));
+                    }
+                    else if (type == "videoChanged")
                     {
                         auto left = JsonFieldOr<double>(a, "left", 0.0);
                         auto right = JsonFieldOr<double>(a, "right", 0.0);
@@ -2320,12 +2407,20 @@ HRESULT CDataBroadcastingWV2::Proxy(ICoreWebView2WebResourceRequestedEventArgs* 
     }
     wil::com_ptr<ICoreWebView2Deferral> deferral;
     args->GetDeferral(deferral.put());
-    if (!ProxyRequest::RequestAsync(*this->proxySession.get(), proxyUrl, method.get(), std::move(contentBuffer), headersPtr, [deferral]() -> void
+    std::wstring diagMethod = method.get() ? method.get() : L"";
+    std::wstring diagUrl = DiagStripUrl(proxyUrl);
+    this->DiagLog(L"proxy", L"request " + diagMethod + L" " + diagUrl);
+    if (!ProxyRequest::RequestAsync(*this->proxySession.get(), proxyUrl, method.get(), std::move(contentBuffer), headersPtr, [this, deferral, diagMethod, diagUrl](DWORD error) -> void
     {
-        // error
+        // error (DNS/接続/TLS等の失敗。WinHTTPエラーコード付き)
+        this->DiagLog(L"proxy", L"error " + diagMethod + L" " + diagUrl
+            + L" winhttpError=" + std::to_wstring(error));
         deferral->Complete();
-    }, [this, args = wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs>(args), deferral](DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content) -> void
+    }, [this, args = wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs>(args), deferral, diagMethod, diagUrl](DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content) -> void
     {
+        this->DiagLog(L"proxy", L"response " + diagMethod + L" " + diagUrl
+            + L" status=" + std::to_wstring(statusCode)
+            + L" bytes=" + std::to_wstring(contentLength));
         if (this->hMessageWnd)
         {
             auto response = new DeferralResponse
@@ -2346,6 +2441,7 @@ HRESULT CDataBroadcastingWV2::Proxy(ICoreWebView2WebResourceRequestedEventArgs* 
         return;
     }))
     {
+        this->DiagLog(L"proxy", L"request-start-failed " + diagMethod + L" " + diagUrl);
         deferral->Complete();
     }
     return S_OK;
@@ -2998,6 +3094,9 @@ void CDataBroadcastingWV2::SetNetworkState(bool enable)
 
 void CDataBroadcastingWV2::UpdateNetworkState()
 {
+    this->DiagLog(L"network", L"UpdateNetworkState enableNetwork=" + std::to_wstring(this->enableNetwork ? 1 : 0)
+        + L" proxySession=" + std::to_wstring(this->proxySession ? 1 : 0)
+        + L" webView=" + std::to_wstring(this->webView ? 1 : 0));
     if (!this->webView)
     {
         return;
