@@ -269,7 +269,7 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <CompileAs>CompileAsC</CompileAs>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
-      <AdditionalOptions>/experimental:c11atomics /wd4146 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/experimental:c11atomics /W0 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="InputDialog.cpp" />
     <ClCompile Include="NVRAMSettingsDialog.cpp" />
