@@ -314,31 +314,44 @@ bool ProxyRequest::RequestAsync
     {
         return fail(L"status-callback");
     }
-    // BML双方向通信・XML-AITプル取得向けにUser-AgentとAcceptを付ける。
-    // 呼び出し側が指定済みの場合はそちらを優先する。
-    // AcceptはWinHttpOpenRequestが付けた*/*を置き換えるためREPLACEを使う
-    {
-        auto broadcastHeaders = session.GetBroadcastHeadersForUrl(url);
-        if (!HasHeader(headers, L"User-Agent"))
+    // ヘッダ追加は失敗してもリクエスト全体を落とさない。
+    // 最初の失敗を警告として呼び出し側へ返し (attemptError/attemptStage)、
+    // そのヘッダだけ飛ばして送信を続ける。
+    auto addHeader = [&](const std::wstring& headerLine, const wchar_t* stage) {
+        // ADD|REPLACE: 既存なら置き換え、無ければ追加する。
+        // REPLACE単独だと、まだ存在しないヘッダ (User-Agent等。
+        // WinHttpOpenでUA未指定のため既定では付かない) に対して
+        // ERROR_WINHTTP_HEADER_NOT_FOUND (12150) で失敗する。
+        if (!WinHttpAddRequestHeaders(request, headerLine.data(), (DWORD)headerLine.size(),
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE))
         {
-            auto headerLine = L"User-Agent: " + broadcastHeaders.first;
-            if (!WinHttpAddRequestHeaders(request, headerLine.data(), (DWORD)headerLine.size(), WINHTTP_ADDREQ_FLAG_REPLACE))
+            if (attemptError && *attemptError == 0)
             {
-                return fail(L"add-broadcast-header");
+                *attemptError = GetLastError();
+            }
+            if (attemptStage && (*attemptStage == nullptr || (*attemptStage)[0] == L'\0'))
+            {
+                *attemptStage = stage;
             }
         }
-        if (!HasHeader(headers, L"Accept"))
+    };
+    // BML双方向通信・XML-AITプル取得向けにUser-AgentとAcceptを付ける。
+    // 呼び出し側が指定済みの場合はそちらを優先する。
+    // AcceptはWinHttpOpenRequestが付けた*/*を置き換える
+    {
+        auto broadcastHeaders = session.GetBroadcastHeadersForUrl(url);
+        if (!HasHeader(headers, L"User-Agent") && !broadcastHeaders.first.empty())
         {
-            auto headerLine = L"Accept: " + broadcastHeaders.second;
-            if (!WinHttpAddRequestHeaders(request, headerLine.data(), (DWORD)headerLine.size(), WINHTTP_ADDREQ_FLAG_REPLACE))
-            {
-                return fail(L"add-broadcast-header");
-            }
+            addHeader(L"User-Agent: " + broadcastHeaders.first, L"add-broadcast-header");
+        }
+        if (!HasHeader(headers, L"Accept") && !broadcastHeaders.second.empty())
+        {
+            addHeader(L"Accept: " + broadcastHeaders.second, L"add-broadcast-header");
         }
     }
     for (auto&& header : headers)
     {
-        if (!header.first || !header.second)
+        if (!header.first || !header.second || !header.second[0])
         {
             continue;
         }
@@ -350,10 +363,7 @@ bool ProxyRequest::RequestAsync
         {
             continue;
         }
-        if (!WinHttpAddRequestHeaders(request, headerLine.data(), (DWORD)headerLine.size(), WINHTTP_ADDREQ_FLAG_ADD))
-        {
-            return fail(L"add-header");
-        }
+        addHeader(headerLine, L"add-header");
     }
     auto payloadSize = preq->payload.size();
     if (payloadSize > std::numeric_limits<DWORD>::max())
@@ -381,6 +391,9 @@ bool ProxyRequest::RequestAsync
     const wchar_t* firstStage = L"";
     if (attempt(session.GetSession(), payload, errorCallback, callback, &firstError, &firstStage))
     {
+        // 成功時でもヘッダ追加失敗等の警告があれば呼び出し側へ返す
+        if (startError) { *startError = firstError; }
+        if (startStage) { *startStage = firstStage; }
         return true;
     }
     // Retry once without proxy autodetection. On tethering and other
