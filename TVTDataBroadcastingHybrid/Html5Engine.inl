@@ -481,7 +481,6 @@ void CDataBroadcastingWV2::SendHtml5Config()
             [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
             [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
     });
-    }
     // getIRDID / getDeviceIdentifier用のID一覧 (ini + 実カード。実カード優先)
     RunGuarded(this->m_pApp, L"SendHtml5Config/StartReadCardIdAsync", [this]() {
         this->StartReadCardIdAsync();
@@ -2998,6 +2997,7 @@ void CDataBroadcastingWV2::CheckReservations()
             [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
             [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
     });
+    }
     RunGuarded(this->m_pApp, L"CheckReservations/LoadReservations", [this]() {
         this->LoadReservations();
     });
