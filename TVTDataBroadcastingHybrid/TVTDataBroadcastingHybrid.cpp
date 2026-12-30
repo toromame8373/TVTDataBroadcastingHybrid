@@ -2410,6 +2410,8 @@ HRESULT CDataBroadcastingWV2::Proxy(ICoreWebView2WebResourceRequestedEventArgs* 
     std::wstring diagMethod = method.get() ? method.get() : L"";
     std::wstring diagUrl = DiagStripUrl(proxyUrl);
     this->DiagLog(L"proxy", L"request " + diagMethod + L" " + diagUrl);
+    DWORD startError = 0;
+    const wchar_t* startStage = L"";
     if (!ProxyRequest::RequestAsync(*this->proxySession.get(), proxyUrl, method.get(), std::move(contentBuffer), headersPtr, [this, deferral, diagMethod, diagUrl](DWORD error) -> void
     {
         // error (DNS/接続/TLS等の失敗。WinHTTPエラーコード付き)
@@ -2439,10 +2441,18 @@ HRESULT CDataBroadcastingWV2::Proxy(ICoreWebView2WebResourceRequestedEventArgs* 
             deferral->Complete();
         }
         return;
-    }))
+    }, &startError, &startStage))
     {
-        this->DiagLog(L"proxy", L"request-start-failed " + diagMethod + L" " + diagUrl);
+        this->DiagLog(L"proxy", L"request-start-failed " + diagMethod + L" " + diagUrl
+            + L" stage=" + startStage
+            + L" winhttpError=" + std::to_wstring(startError));
         deferral->Complete();
+    }
+    else if (startStage && startStage[0])
+    {
+        this->DiagLog(L"proxy", L"request-started-via-fallback " + diagMethod + L" " + diagUrl
+            + L" stage=" + startStage
+            + L" winhttpError=" + std::to_wstring(startError));
     }
     return S_OK;
 }
