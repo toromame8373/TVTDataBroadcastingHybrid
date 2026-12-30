@@ -596,7 +596,8 @@ declare global {
         }
     });
     setInterval(() => {
-        if (lastUTCNPT == null) {
+        // アラーム未登録時は100msごとの起床だけで終わらせる
+        if (lastUTCNPT == null || utcnptAlarms.size === 0) {
             return;
         }
         const now = lastUTCNPT.npt + (Date.now() - lastUTCNPT.receivedAt) / 1000;
