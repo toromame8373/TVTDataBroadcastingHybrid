@@ -510,6 +510,9 @@ void CDataBroadcastingWV2::SendHtml5Config()
     RunGuarded(this->m_pApp, L"SendHtml5Config/FontAssignmentMode", [this, &fontAssignmentMode]() {
         fontAssignmentMode = wstrToUTF8String(BroadcastSettings::NormalizeFontAssignmentMode(this->GetIniItem(L"FontAssignmentMode", L"split")).c_str());
     });
+    this->DiagLog(L"html5", L"SendHtml5Config html5Enabled=" + std::to_wstring(this->html5Enabled ? 1 : 0)
+        + L" proxySession=" + std::to_wstring(this->proxySession ? 1 : 0)
+        + L" enableNetwork=" + std::to_wstring(this->enableNetwork ? 1 : 0));
     nlohmann::json msg{
         { "type", "html5Config" },
         { "enabled", this->html5Enabled && this->proxySession != nullptr },
@@ -727,8 +730,16 @@ std::string CDataBroadcastingWV2::BuildHtml5ConfigScript()
 
 void CDataBroadcastingWV2::LaunchHtml5(const nlohmann::json& launch)
 {
+    this->DiagLog(L"html5", L"LaunchHtml5 html5Enabled=" + std::to_wstring(this->html5Enabled ? 1 : 0)
+        + L" webViewEnvironment=" + std::to_wstring(this->webViewEnvironment ? 1 : 0)
+        + L" proxySession=" + std::to_wstring(this->proxySession ? 1 : 0)
+        + L" enableNetwork=" + std::to_wstring(this->enableNetwork ? 1 : 0)
+        + L" profile=" + utf8StrToWString(launch.value("profile", std::string("hybridcast")).c_str())
+        + L" autoStart=" + std::to_wstring(launch.value("autoStart", false) ? 1 : 0)
+        + L" url=" + DiagStripUrlUtf8(launch.value("url", std::string())));
     if (!this->html5Enabled || !this->webViewEnvironment)
     {
+        this->DiagLog(L"html5", L"LaunchHtml5 aborted (disabled or no environment)");
         return;
     }
     auto url = launch.value("url", std::string());
@@ -893,6 +904,7 @@ void CDataBroadcastingWV2::CreateHtml5WebView()
                 wil::unique_cotaskmem_string uri;
                 if (args && SUCCEEDED(args->get_Uri(uri.put())))
                 {
+                    this->DiagLog(L"html5-nav", L"starting " + DiagStripUrl(uri.get()));
                     this->SetHtml5Status(uri.get(), true);
                 }
             });
@@ -925,11 +937,18 @@ void CDataBroadcastingWV2::CreateHtml5WebView()
             }
             BOOL success = FALSE;
             args->get_IsSuccess(&success);
+            COREWEBVIEW2_WEB_ERROR_STATUS navStatus = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+            args->get_WebErrorStatus(&navStatus);
             wil::unique_cotaskmem_string uri;
+            std::wstring sourceUri;
             if (this->html5WebView && SUCCEEDED(this->html5WebView->get_Source(uri.put())))
             {
+                sourceUri = uri.get();
                 this->SetHtml5Status(uri.get(), false);
             }
+            this->DiagLog(L"html5-nav", L"completed success=" + std::to_wstring(success ? 1 : 0)
+                + L" webErrorStatus=" + std::to_wstring((int)navStatus)
+                + L" url=" + DiagStripUrl(sourceUri));
             if (!success && this->html5Active)
             {
                 COREWEBVIEW2_WEB_ERROR_STATUS status;
@@ -1015,9 +1034,13 @@ void CDataBroadcastingWV2::NavigateHtml5()
     {
         auto baseUserAgent = CaptureBaseUserAgent(this->webView.get());
         auto profile = NormalizeProfile(this->html5Launch.value("profile", std::string("hybridcast")));
-        ApplyWebViewUserAgent(this->html5WebView.get(), ResolveHtml5UserAgent(profile, baseUserAgent,
+        auto resolvedUserAgent = ResolveHtml5UserAgent(profile, baseUserAgent,
             [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
-            [this](const std::string& p, const std::wstring& base) { return this->BuildUserAgent(p, base); }));
+            [this](const std::string& p, const std::wstring& base) { return this->BuildUserAgent(p, base); });
+        this->DiagLog(L"html5", L"NavigateHtml5 profile=" + utf8StrToWString(profile.c_str())
+            + L" userAgent=" + resolvedUserAgent
+            + L" url=" + DiagStripUrlUtf8(this->html5Launch.value("url", std::string())));
+        ApplyWebViewUserAgent(this->html5WebView.get(), resolvedUserAgent);
         SyncProxySettingsFromIni(this->proxySession.get(), baseUserAgent,
             [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
             [this](const std::string& p, const std::wstring& base) { return this->BuildUserAgent(p, base); });
@@ -1033,6 +1056,10 @@ void CDataBroadcastingWV2::NavigateHtml5()
         this->html5ScriptId.clear();
     }
     auto script = utf8StrToWString((this->BuildHtml5ConfigScript() + this->html5RuntimeScript).c_str());
+    if (this->Html5DebugEnabled())
+    {
+        script = std::wstring(DiagConsoleCaptureScript()) + script;
+    }
     auto generation = this->BumpHtml5Generation();
     this->html5WebView->AddScriptToExecuteOnDocumentCreated(script.c_str(), Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
         [this, generation](HRESULT error, LPCWSTR id) -> HRESULT {
@@ -1254,11 +1281,16 @@ void CDataBroadcastingWV2::PostToHtml5(const nlohmann::json& message)
 
 void CDataBroadcastingWV2::OnHtml5WebMessage(const nlohmann::json& a)
 {
+    auto type = a.value("type", std::string());
+    if (type == "diagLog")
+    {
+        this->DiagLog(L"html5-js", utf8StrToWString(a.value("text", std::string()).c_str()));
+        return;
+    }
     if (!this->html5Active)
     {
         return;
     }
-    auto type = a.value("type", std::string());
     if (type == "html5Video")
     {
         this->html5LastVideo = a;
@@ -1570,7 +1602,11 @@ nlohmann::json CDataBroadcastingWV2::HandleHtml5NativeRPC(const std::string& met
     }
     if (method == "confirmIPNetwork")
     {
-        return this->proxySession != nullptr && this->enableNetwork;
+        bool result = this->proxySession != nullptr && this->enableNetwork;
+        this->DiagLog(L"network", L"confirmIPNetwork=" + std::to_wstring(result ? 1 : 0)
+            + L" proxySession=" + std::to_wstring(this->proxySession ? 1 : 0)
+            + L" enableNetwork=" + std::to_wstring(this->enableNetwork ? 1 : 0));
+        return result;
     }
     if (method == "storeDataResource")
     {
@@ -1746,6 +1782,9 @@ HRESULT CDataBroadcastingWV2::OnHtml5WebResourceRequested(ICoreWebView2WebResour
     // 通信が無効の場合は外部へのリクエストを全てブロックする
     if (!(this->proxySession && this->enableNetwork))
     {
+        this->DiagLog(L"network", L"html5 request blocked proxySession=" + std::to_wstring(this->proxySession ? 1 : 0)
+            + L" enableNetwork=" + std::to_wstring(this->enableNetwork ? 1 : 0)
+            + L" url=" + DiagStripUrl(uri.get()));
         wil::com_ptr<ICoreWebView2WebResourceResponse> response;
         if (SUCCEEDED(env->CreateWebResourceResponse(nullptr, 403, L"Blocked", L"", response.put())))
         {
