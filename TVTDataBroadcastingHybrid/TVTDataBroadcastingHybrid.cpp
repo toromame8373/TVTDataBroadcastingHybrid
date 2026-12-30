@@ -3346,6 +3346,11 @@ bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
             if (this->GetIniItem(L"EnableNetwork", 0))
             {
                 this->proxySession = std::unique_ptr<ProxySession>(new ProxySession());
+                // TLS失敗等の詳細診断 (Html5Debug時のみdebug.logへ)。
+                // DiagLog側で有効判定するので常時設定してよい。
+                this->proxySession->SetDiagLogger([this](const std::wstring& text) {
+                    this->DiagLog(L"proxy", text);
+                });
             }
         });
     }
