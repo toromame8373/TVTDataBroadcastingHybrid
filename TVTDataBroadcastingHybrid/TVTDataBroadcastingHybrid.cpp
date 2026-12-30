@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <winscard.h>
 #include <thread>
+#include <condition_variable>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <fstream>
@@ -450,6 +451,7 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
         bool enabled = this->GetIniItem(L"Html5Debug", 0) != 0;
         this->html5DebugCached.store(enabled, std::memory_order_relaxed);
         this->rootCertDiagEnabled.store(enabled, std::memory_order_relaxed);
+        this->RefreshBmlSaveCache();
     }
     // Html5Debug=1のときだけdebug.logへ1行記録する (日時付き)。
     // 個人情報 (カードID・クエリ文字列等) は呼び出し側で除去すること。
@@ -780,6 +782,57 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     void RootCertDiagSection(WORD pid, const std::vector<BYTE>& section,
         std::vector<std::wstring>& lines);
     void ResetRootCertDiagState();
+    // BMLファイル保存 (ini SaveBmlFiles=1のときだけ)。DSM-CC
+    // データカルーセルのDII (0x3B) / DDB (0x3C) をTSスレッドで
+    // 再構成し、完成モジュールをワーカースレッドでファイルへ書く。
+    // 無効時はatomicの読み取り1回だけで素通りする。
+    std::atomic<bool> bmlSaveEnabled{ false };
+    struct BmlSaveJob
+    {
+        std::wstring service;
+        WORD pid = 0;
+        uint32_t downloadId = 0;
+        uint16_t moduleId = 0;
+        int version = 0;
+        std::wstring name;
+        std::vector<BYTE> data;
+    };
+    struct BmlModuleInfo
+    {
+        uint32_t size = 0;
+        int version = 0;
+        uint16_t blockSize = 0;
+        std::wstring name;
+    };
+    struct BmlModulePartial
+    {
+        std::map<uint16_t, std::vector<BYTE>> blocks;
+        size_t bytes = 0;
+    };
+    std::mutex bmlSaveStateMutex;
+    std::unordered_map<WORD, RootCertDiagPartial> bmlSavePartials;
+    std::map<uint64_t, BmlModuleInfo> bmlModuleInfos;
+    std::map<uint64_t, BmlModulePartial> bmlModulePartials;
+    size_t bmlModulePartialBytes = 0;
+    std::unordered_set<uint64_t> bmlSaveSeenHashes;
+    std::wstring bmlSaveServiceName;
+    std::mutex bmlSaveQueueMutex;
+    std::condition_variable bmlSaveCv;
+    std::queue<BmlSaveJob> bmlSaveQueue;
+    bool bmlSaveStop = false;
+    std::thread bmlSaveThread;
+    std::wstring bmlSaveDirectory;
+    int bmlSaveMaxFiles = 2000;
+    int bmlSaveMaxTotalMB = 256;
+    void RefreshBmlSaveCache();
+    void BmlSavePacket(BYTE* packet);
+    void BmlSaveAppend(WORD pid, const BYTE* data, size_t size, bool mayStartNew);
+    void BmlSaveSection(WORD pid, const std::vector<BYTE>& section);
+    void BmlSaveTryComplete(uint64_t infoKey, WORD pid, uint32_t downloadId, uint16_t moduleId);
+    void ResetBmlSaveState();
+    void StopBmlSaveWorker();
+    void BmlSaveWorkerLoop();
+    void BmlSaveWriteJob(const BmlSaveJob& job);
     // 外部端末連携 (既定では無効)
     std::atomic<bool> companionRunning{ false };
     std::thread companionThread;
@@ -1488,6 +1541,652 @@ void CDataBroadcastingWV2::RootCertDiagPacket(BYTE* packet)
     }
 }
 
+// ===== BMLファイル保存 =====
+// DSM-CCデータカルーセルのモジュールを再構成してファイルへ保存する。
+// DII (table_id 0x3B) でモジュール一覧 (ID・サイズ・版・名前) を知り、
+// DDB (table_id 0x3C) のブロックを集めて完成したら保存キューへ渡す。
+// ファイルI/Oはワーカースレッド側で行い、TSスレッドを止めない。
+namespace
+{
+std::wstring BmlSaveSanitize(const std::wstring& text, size_t maxLength)
+{
+    std::wstring result;
+    for (wchar_t c : text)
+    {
+        if (c < 0x20 || c == L'\\' || c == L'/' || c == L':' || c == L'*'
+            || c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|')
+        {
+            result += L'_';
+        }
+        else
+        {
+            result += c;
+        }
+        if (result.size() >= maxLength)
+        {
+            break;
+        }
+    }
+    while (!result.empty() && (result.back() == L'.' || result.back() == L' '))
+    {
+        result.pop_back();
+    }
+    return result.empty() ? std::wstring(L"unknown") : result;
+}
+
+uint64_t BmlSaveModuleKey(WORD pid, uint32_t downloadId, uint16_t moduleId)
+{
+    return (static_cast<uint64_t>(pid) << 48)
+        | (static_cast<uint64_t>(downloadId) << 16) | moduleId;
+}
+
+std::wstring BmlSaveDecodeName(const BYTE* data, size_t size)
+{
+    // モジュール名はASCII/Shift_JIS想定。印字可能範囲だけ拾う。
+    std::string narrow;
+    for (size_t i = 0; i < size && data[i] != 0; i++)
+    {
+        narrow += static_cast<char>(data[i]);
+    }
+    if (narrow.empty())
+    {
+        return {};
+    }
+    int length = MultiByteToWideChar(932, 0, narrow.c_str(), -1, nullptr, 0);
+    if (length <= 1)
+    {
+        return {};
+    }
+    std::wstring wide(length, 0);
+    MultiByteToWideChar(932, 0, narrow.c_str(), -1, &wide[0], length);
+    wide.resize(length - 1);
+    // パス部分は落としてファイル名だけ使う
+    auto pos = wide.find_last_of(L"/\\");
+    if (pos != std::wstring::npos)
+    {
+        wide = wide.substr(pos + 1);
+    }
+    return BmlSaveSanitize(wide, 80);
+}
+} // namespace
+
+void CDataBroadcastingWV2::RefreshBmlSaveCache()
+{
+    bool enabled = this->GetIniItem(L"SaveBmlFiles", 0) != 0;
+    if (enabled)
+    {
+        std::wstring directory = this->GetIniItem(L"SaveBmlDirectory", L"");
+        if (directory.empty())
+        {
+            directory = (std::filesystem::path(this->baseDirectory) / L"bml").wstring();
+        }
+        int maxFiles = this->GetIniItem(L"SaveBmlMaxFiles", 2000);
+        int maxTotalMB = this->GetIniItem(L"SaveBmlMaxTotalMB", 256);
+        std::lock_guard<std::mutex> lock(this->bmlSaveQueueMutex);
+        this->bmlSaveDirectory = directory;
+        this->bmlSaveMaxFiles = (std::max)(1, (std::min)(maxFiles, 100000));
+        this->bmlSaveMaxTotalMB = (std::max)(1, (std::min)(maxTotalMB, 65536));
+        if (!this->bmlSaveThread.joinable())
+        {
+            this->bmlSaveStop = false;
+            this->bmlSaveThread = std::thread(&CDataBroadcastingWV2::BmlSaveWorkerLoop, this);
+        }
+    }
+    this->bmlSaveEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+void CDataBroadcastingWV2::ResetBmlSaveState()
+{
+    std::lock_guard<std::mutex> lock(this->bmlSaveStateMutex);
+    this->bmlSavePartials.clear();
+    this->bmlModuleInfos.clear();
+    this->bmlModulePartials.clear();
+    this->bmlModulePartialBytes = 0;
+    this->bmlSaveSeenHashes.clear();
+}
+
+void CDataBroadcastingWV2::StopBmlSaveWorker()
+{
+    this->bmlSaveEnabled.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(this->bmlSaveQueueMutex);
+        this->bmlSaveStop = true;
+        std::queue<BmlSaveJob> empty;
+        this->bmlSaveQueue.swap(empty);
+    }
+    this->bmlSaveCv.notify_all();
+    if (this->bmlSaveThread.joinable())
+    {
+        this->bmlSaveThread.join();
+    }
+    this->ResetBmlSaveState();
+}
+
+void CDataBroadcastingWV2::BmlSaveWorkerLoop()
+{
+    for (;;)
+    {
+        BmlSaveJob job;
+        {
+            std::unique_lock<std::mutex> lock(this->bmlSaveQueueMutex);
+            this->bmlSaveCv.wait(lock, [this]() {
+                return this->bmlSaveStop || !this->bmlSaveQueue.empty();
+            });
+            if (this->bmlSaveStop)
+            {
+                return;
+            }
+            job = std::move(this->bmlSaveQueue.front());
+            this->bmlSaveQueue.pop();
+        }
+        try
+        {
+            this->BmlSaveWriteJob(job);
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+void CDataBroadcastingWV2::BmlSaveWriteJob(const BmlSaveJob& job)
+{
+    std::wstring directory;
+    int maxFiles = 2000;
+    int maxTotalMB = 256;
+    {
+        std::lock_guard<std::mutex> lock(this->bmlSaveQueueMutex);
+        directory = this->bmlSaveDirectory;
+        maxFiles = this->bmlSaveMaxFiles;
+        maxTotalMB = this->bmlSaveMaxTotalMB;
+    }
+    if (directory.empty())
+    {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec)
+    {
+        return;
+    }
+    // 拡張子: モジュール名にあればそれ、無ければ中身から推定
+    std::wstring name = job.name;
+    if (name.empty() || name.find(L'.') == std::wstring::npos)
+    {
+        std::wstring ext = L".bin";
+        const auto& d = job.data;
+        auto startsWith = [&d](const char* text) {
+            size_t n = strlen(text);
+            return d.size() >= n && memcmp(d.data(), text, n) == 0;
+        };
+        if (startsWith("<?xml") || startsWith("<bml") || startsWith("<!DOCTYPE"))
+        {
+            ext = L".bml";
+        }
+        else if (d.size() >= 4 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G')
+        {
+            ext = L".png";
+        }
+        else if (d.size() >= 3 && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff)
+        {
+            ext = L".jpg";
+        }
+        else if (startsWith("GIF8"))
+        {
+            ext = L".gif";
+        }
+        name = (name.empty() ? std::wstring(L"module") : name) + ext;
+    }
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    wchar_t stamp[32] = {};
+    swprintf_s(stamp, L"%04d%02d%02d-%02d%02d%02d",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    wchar_t ids[64] = {};
+    swprintf_s(ids, L"pid%04x_dl%08x_mod%04x_v%02x",
+        job.pid, job.downloadId, job.moduleId, job.version & 0xff);
+    std::wstring base = BmlSaveSanitize(job.service, 40) + L"_" + stamp + L"_" + ids + L"_" + name;
+    auto path = std::filesystem::path(directory) / base;
+    for (int suffix = 2; std::filesystem::exists(path, ec); suffix++)
+    {
+        path = std::filesystem::path(directory)
+            / (base + L"_" + std::to_wstring(suffix));
+    }
+    auto tmpPath = path;
+    tmpPath += L".tmp";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out)
+        {
+            return;
+        }
+        out.write(reinterpret_cast<const char*>(job.data.data()),
+            static_cast<std::streamsize>(job.data.size()));
+        if (!out)
+        {
+            out.close();
+            std::filesystem::remove(tmpPath, ec);
+            return;
+        }
+    }
+    std::filesystem::rename(tmpPath, path, ec);
+    if (ec)
+    {
+        std::filesystem::remove(tmpPath, ec);
+        return;
+    }
+    this->DiagLog(L"bmlSave", L"saved " + path.filename().wstring()
+        + L" bytes=" + std::to_wstring(job.data.size()));
+    // ローテーション: 自分が書いた形式のファイルだけを対象に、
+    // 件数・合計容量の上限を超えた分を古い順に消す。
+    struct Entry
+    {
+        std::filesystem::path path;
+        std::filesystem::file_time_type time;
+        uintmax_t size = 0;
+    };
+    std::vector<Entry> entries;
+    uintmax_t total = 0;
+    for (const auto& item : std::filesystem::directory_iterator(directory, ec))
+    {
+        if (ec || !item.is_regular_file(ec))
+        {
+            continue;
+        }
+        std::wstring filename = item.path().filename().wstring();
+        if (filename.find(L"_dl") == std::wstring::npos
+            || filename.find(L"_mod") == std::wstring::npos)
+        {
+            continue;
+        }
+        Entry entry;
+        entry.path = item.path();
+        entry.time = item.last_write_time(ec);
+        entry.size = item.file_size(ec);
+        total += entry.size;
+        entries.push_back(std::move(entry));
+    }
+    std::sort(entries.begin(), entries.end(),
+        [](const Entry& a, const Entry& b) { return a.time < b.time; });
+    const uintmax_t maxTotal = static_cast<uintmax_t>(maxTotalMB) * 1024 * 1024;
+    size_t index = 0;
+    while (index < entries.size()
+        && (entries.size() - index > static_cast<size_t>(maxFiles) || total > maxTotal))
+    {
+        total -= entries[index].size;
+        std::filesystem::remove(entries[index].path, ec);
+        index++;
+    }
+}
+
+// bmlSaveStateMutex保持中に呼ぶ。完成していれば保存キューへ渡す。
+void CDataBroadcastingWV2::BmlSaveTryComplete(uint64_t infoKey, WORD pid,
+    uint32_t downloadId, uint16_t moduleId)
+{
+    auto infoIt = this->bmlModuleInfos.find(infoKey);
+    if (infoIt == this->bmlModuleInfos.end() || infoIt->second.size == 0
+        || infoIt->second.size > 32 * 1024 * 1024)
+    {
+        return;
+    }
+    const BmlModuleInfo info = infoIt->second;
+    uint64_t partialKey = (infoKey << 8) | static_cast<uint8_t>(info.version);
+    auto partialIt = this->bmlModulePartials.find(partialKey);
+    if (partialIt == this->bmlModulePartials.end())
+    {
+        return;
+    }
+    // ブロック番号0から連続してサイズ分そろっているか
+    std::vector<BYTE> data;
+    data.reserve(info.size);
+    for (uint16_t block = 0; data.size() < info.size; block++)
+    {
+        auto blockIt = partialIt->second.blocks.find(block);
+        if (blockIt == partialIt->second.blocks.end())
+        {
+            return; // まだ欠けている
+        }
+        size_t take = (std::min)(blockIt->second.size(), info.size - data.size());
+        data.insert(data.end(), blockIt->second.begin(), blockIt->second.begin() + take);
+    }
+    this->bmlModulePartialBytes -= (std::min)(this->bmlModulePartialBytes, partialIt->second.bytes);
+    this->bmlModulePartials.erase(partialIt);
+    // 重複判定: 同じ内容は二度保存しない
+    uint64_t hash = 1469598103934665603ULL;
+    auto mix = [&hash](BYTE value) {
+        hash ^= value;
+        hash *= 1099511628211ULL;
+    };
+    for (wchar_t c : this->bmlSaveServiceName)
+    {
+        mix(static_cast<BYTE>(c & 0xff));
+        mix(static_cast<BYTE>(c >> 8));
+    }
+    for (int i = 0; i < 8; i++)
+    {
+        mix(static_cast<BYTE>(infoKey >> (i * 8)));
+    }
+    mix(static_cast<BYTE>(info.version));
+    for (BYTE value : data)
+    {
+        mix(value);
+    }
+    if (this->bmlSaveSeenHashes.count(hash))
+    {
+        return;
+    }
+    if (this->bmlSaveSeenHashes.size() >= 8192)
+    {
+        this->bmlSaveSeenHashes.clear();
+    }
+    this->bmlSaveSeenHashes.insert(hash);
+    BmlSaveJob job;
+    job.service = this->bmlSaveServiceName;
+    job.pid = pid;
+    job.downloadId = downloadId;
+    job.moduleId = moduleId;
+    job.version = info.version;
+    job.name = info.name;
+    job.data = std::move(data);
+    {
+        std::lock_guard<std::mutex> lock(this->bmlSaveQueueMutex);
+        if (this->bmlSaveStop || this->bmlSaveQueue.size() >= 64)
+        {
+            return;
+        }
+        this->bmlSaveQueue.push(std::move(job));
+    }
+    this->bmlSaveCv.notify_one();
+}
+
+// 完成セクション1つ (DII/DDB) を解釈する。bmlSaveStateMutex保持中に呼ぶ。
+void CDataBroadcastingWV2::BmlSaveSection(WORD pid, const std::vector<BYTE>& section)
+{
+    if (section.size() < 20 || RootCertDiagCrc32(section.data(), section.size()) != 0)
+    {
+        return;
+    }
+    const BYTE tableId = section[0];
+    const size_t end = section.size() - 4;
+    size_t pos = 8; // セクションヘッダ (3+5)
+    if (pos + 12 > end || section[pos] != 0x11)
+    {
+        return;
+    }
+    const uint16_t messageId = RootCertDiagU16(section.data() + pos + 2);
+    const size_t adaptationLength = section[pos + 9];
+    const size_t messageLength = RootCertDiagU16(section.data() + pos + 10);
+    pos += 12;
+    if (messageLength < adaptationLength || pos + messageLength > end)
+    {
+        return;
+    }
+    const size_t messageEnd = pos + messageLength;
+    pos += adaptationLength;
+    if (tableId == 0x3b && messageId == 0x1002)
+    {
+        // DII: downloadId(4) blockSize(2) ... compatibilityDescriptorLength(2@+16)
+        if (pos + 18 > messageEnd)
+        {
+            return;
+        }
+        const uint32_t downloadId = RootCertDiagU32(section.data() + pos);
+        const uint16_t blockSize = RootCertDiagU16(section.data() + pos + 4);
+        const size_t compatibilityLength = RootCertDiagU16(section.data() + pos + 16);
+        pos += 18;
+        if (pos + compatibilityLength + 2 > messageEnd)
+        {
+            return;
+        }
+        pos += compatibilityLength;
+        const int numberOfModules = RootCertDiagU16(section.data() + pos);
+        pos += 2;
+        for (int i = 0; i < numberOfModules; i++)
+        {
+            if (pos + 8 > messageEnd)
+            {
+                return;
+            }
+            const uint16_t moduleId = RootCertDiagU16(section.data() + pos);
+            const uint32_t moduleSize = RootCertDiagU32(section.data() + pos + 2);
+            const int moduleVersion = section[pos + 6];
+            const size_t moduleInfoLength = section[pos + 7];
+            pos += 8;
+            if (pos + moduleInfoLength > messageEnd)
+            {
+                return;
+            }
+            // moduleInfo記述子から名前 (tag 0x02) を拾う
+            std::wstring name;
+            size_t p = pos;
+            const size_t infoEnd = pos + moduleInfoLength;
+            while (p + 2 <= infoEnd)
+            {
+                const BYTE tag = section[p];
+                const size_t length = section[p + 1];
+                if (p + 2 + length > infoEnd)
+                {
+                    break;
+                }
+                if (tag == 0x02 && length > 0)
+                {
+                    name = BmlSaveDecodeName(section.data() + p + 2, length);
+                }
+                p += 2 + length;
+            }
+            pos += moduleInfoLength;
+            if (moduleSize == 0 || moduleSize > 32 * 1024 * 1024)
+            {
+                continue;
+            }
+            uint64_t key = BmlSaveModuleKey(pid, downloadId, moduleId);
+            BmlModuleInfo info;
+            info.size = moduleSize;
+            info.version = moduleVersion;
+            info.blockSize = blockSize;
+            info.name = name;
+            this->bmlModuleInfos[key] = info;
+            // DDBが先にそろっていた場合に備えて完成判定
+            this->BmlSaveTryComplete(key, pid, downloadId, moduleId);
+        }
+    }
+    else if (tableId == 0x3c && messageId == 0x1003)
+    {
+        // DDB: downloadId(4) moduleId(2) moduleVersion(1) reserved(1)
+        // blockNumber(2) blockData...
+        if (pos + 10 > messageEnd)
+        {
+            return;
+        }
+        const uint32_t downloadId = RootCertDiagU32(section.data() + pos);
+        const uint16_t moduleId = RootCertDiagU16(section.data() + pos + 4);
+        const int moduleVersion = section[pos + 6];
+        const uint16_t blockNumber = RootCertDiagU16(section.data() + pos + 8);
+        pos += 10;
+        if (pos >= messageEnd)
+        {
+            return;
+        }
+        uint64_t infoKey = BmlSaveModuleKey(pid, downloadId, moduleId);
+        uint64_t partialKey = (infoKey << 8) | static_cast<uint8_t>(moduleVersion);
+        auto& partial = this->bmlModulePartials[partialKey];
+        if (partial.blocks.count(blockNumber))
+        {
+            return; // カルーセルの繰り返し
+        }
+        size_t blockBytes = messageEnd - pos;
+        if (this->bmlModulePartialBytes + blockBytes > 64 * 1024 * 1024
+            || this->bmlModulePartials.size() > 256)
+        {
+            // 溜め込み上限。古い未完成分を捨てて再送を待つ
+            this->bmlModulePartials.clear();
+            this->bmlModulePartialBytes = 0;
+            return;
+        }
+        partial.blocks[blockNumber].assign(section.begin() + pos, section.begin() + messageEnd);
+        partial.bytes += blockBytes;
+        this->bmlModulePartialBytes += blockBytes;
+        // 版がDIIと合っている場合だけ完成判定 (TryComplete側で照合)
+        auto infoIt = this->bmlModuleInfos.find(infoKey);
+        if (infoIt != this->bmlModuleInfos.end() && infoIt->second.version == moduleVersion)
+        {
+            this->BmlSaveTryComplete(infoKey, pid, downloadId, moduleId);
+        }
+    }
+}
+
+void CDataBroadcastingWV2::BmlSaveAppend(WORD pid, const BYTE* data, size_t size, bool mayStartNew)
+{
+    size_t pos = 0;
+    while (pos < size)
+    {
+        auto it = this->bmlSavePartials.find(pid);
+        if (it == this->bmlSavePartials.end())
+        {
+            if (!mayStartNew)
+            {
+                return;
+            }
+            while (pos < size && data[pos] == 0xff)
+            {
+                pos++;
+            }
+            if (pos >= size || (data[pos] != 0x3b && data[pos] != 0x3c))
+            {
+                return;
+            }
+            it = this->bmlSavePartials.emplace(pid, RootCertDiagPartial{}).first;
+        }
+        auto& partial = it->second;
+        size_t want = partial.expected == 0
+            ? (std::min)(3 - partial.data.size(), size - pos)
+            : (std::min)(partial.expected - partial.data.size(), size - pos);
+        partial.data.insert(partial.data.end(), data + pos, data + pos + want);
+        pos += want;
+        if (partial.expected == 0 && partial.data.size() == 3)
+        {
+            const size_t sectionLength = ((partial.data[1] & 0x0f) << 8) | partial.data[2];
+            if (sectionLength < 4 || sectionLength > 4093)
+            {
+                this->bmlSavePartials.erase(it);
+                return;
+            }
+            partial.expected = 3 + sectionLength;
+        }
+        if (partial.expected != 0 && partial.data.size() >= partial.expected)
+        {
+            std::vector<BYTE> section = std::move(partial.data);
+            this->bmlSavePartials.erase(it);
+            this->BmlSaveSection(pid, section);
+            if (!mayStartNew)
+            {
+                return;
+            }
+        }
+        else if (pos >= size)
+        {
+            return;
+        }
+    }
+}
+
+void CDataBroadcastingWV2::BmlSavePacket(BYTE* packet)
+{
+    if (!packet || packet[0] != 0x47 || (packet[1] & 0x80))
+    {
+        return;
+    }
+    const WORD pid = static_cast<WORD>(((packet[1] << 8) | packet[2]) & 0x1fff);
+    if (pid == 0x1fff)
+    {
+        return;
+    }
+    const bool pusi = (packet[1] & 0x40) != 0;
+    const int adaptationControl = (packet[3] >> 4) & 0x03;
+    if (adaptationControl == 0 || adaptationControl == 2)
+    {
+        return;
+    }
+    const int continuity = packet[3] & 0x0f;
+    size_t offset = 4;
+    if (adaptationControl == 3)
+    {
+        offset += 1 + packet[4];
+        if (offset >= 188)
+        {
+            return;
+        }
+    }
+    std::lock_guard<std::mutex> lock(this->bmlSaveStateMutex);
+    auto it = this->bmlSavePartials.find(pid);
+    if (!pusi)
+    {
+        if (it == this->bmlSavePartials.end())
+        {
+            return;
+        }
+        if (it->second.lastContinuity >= 0)
+        {
+            if (continuity == it->second.lastContinuity)
+            {
+                return;
+            }
+            if (continuity != ((it->second.lastContinuity + 1) & 0x0f))
+            {
+                this->bmlSavePartials.erase(it);
+                return;
+            }
+        }
+        this->BmlSaveAppend(pid, packet + offset, 188 - offset, false);
+    }
+    else
+    {
+        const size_t pointer = packet[offset];
+        const size_t sectionStart = offset + 1 + pointer;
+        if (sectionStart > 188)
+        {
+            if (it != this->bmlSavePartials.end())
+            {
+                this->bmlSavePartials.erase(it);
+            }
+            return;
+        }
+        if (it != this->bmlSavePartials.end()
+            && it->second.lastContinuity >= 0
+            && continuity == it->second.lastContinuity)
+        {
+            return;
+        }
+        if (pointer > 0 && it != this->bmlSavePartials.end())
+        {
+            if (it->second.lastContinuity >= 0
+                && continuity != ((it->second.lastContinuity + 1) & 0x0f))
+            {
+                this->bmlSavePartials.erase(it);
+            }
+            else
+            {
+                this->BmlSaveAppend(pid, packet + offset + 1, pointer, false);
+                this->bmlSavePartials.erase(pid);
+            }
+        }
+        else if (it != this->bmlSavePartials.end())
+        {
+            this->bmlSavePartials.erase(it);
+        }
+        if (sectionStart < 188)
+        {
+            this->BmlSaveAppend(pid, packet + sectionStart, 188 - sectionStart, true);
+        }
+    }
+    auto remaining = this->bmlSavePartials.find(pid);
+    if (remaining != this->bmlSavePartials.end())
+    {
+        remaining->second.lastContinuity = continuity;
+    }
+}
+
 BOOL CALLBACK CDataBroadcastingWV2::StreamCallback(BYTE* pData, void* pClientData)
 {
     auto pThis = (CDataBroadcastingWV2*)pClientData;
@@ -1498,6 +2197,17 @@ BOOL CALLBACK CDataBroadcastingWV2::StreamCallback(BYTE* pData, void* pClientDat
         try
         {
             pThis->RootCertDiagPacket(pData);
+        }
+        catch (...)
+        {
+        }
+    }
+    // BMLファイル保存。SaveBmlFiles=1のときだけ。例外でTS処理を止めない。
+    if (pThis->bmlSaveEnabled.load(std::memory_order_relaxed))
+    {
+        try
+        {
+            pThis->BmlSavePacket(pData);
         }
         catch (...)
         {
@@ -1601,6 +2311,10 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
     currentService.serviceInfo.Size = sizeof(currentService.serviceInfo);
     this->m_pApp->GetServiceInfo(serviceIndex, &currentService.serviceInfo);
     this->currentService = currentService.serviceInfo;
+    {
+        std::lock_guard<std::mutex> lock(this->bmlSaveStateMutex);
+        this->bmlSaveServiceName = this->currentService.szServiceName;
+    }
     std::unordered_set<WORD> pesPIDList;
     for (auto i = 0; i < numServices; i++)
     {
@@ -1650,6 +2364,7 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
         this->currentServiceIsOneSeg = false;
         this->packetQueue.clear();
         this->ResetRootCertDiagState();
+        this->ResetBmlSaveState();
         // サービスが変われば手動終了の抑止は解除し、旧サービスの
         // 生成中コールバックは世代トークンで無効化する。
         // 付随処理は個別分離し、どれが失敗しても後段のTune()を止めない。
@@ -3184,6 +3899,7 @@ void CDataBroadcastingWV2::Disable(bool finalize)
         }
     });
     guarded(L"Disable/ResetRootCertDiag", [this]() { this->ResetRootCertDiagState(); });
+    guarded(L"Disable/StopBmlSaveWorker", [this]() { this->StopBmlSaveWorker(); });
     this->oneSegWindow = nullptr;
     guarded(L"Disable/DestroyRemoteWindow", [this]() {
         if (this->hRemoteWnd)
