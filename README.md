@@ -117,6 +117,10 @@ EnableHybridcast=1
 | `Html5KeyCodes` / `Html5KeySetValues` | リモコンキーコードの上書き |
 | `BroadcastObjectTypes` | 放送映像objectとして扱うMIMEタイプ |
 | `Html5Debug` | 1でHTML5エンジンのDevToolsとログを有効化 |
+| `SaveBmlFiles` | 1でデータカルーセルのモジュール（BML文書・画像等）をファイル保存（既定0=無効）。サービス名・日時・PID・downloadId・moduleId・版付きの名前で保存し、同じ内容は重複保存しません |
+| `SaveBmlDirectory` | BMLファイルの保存先（未設定時はプラグインフォルダ内の `bml`） |
+| `SaveBmlMaxFiles` | 保存ファイル数の上限（既定2000）。超えた分は古い順に削除 |
+| `SaveBmlMaxTotalMB` | 保存合計容量の上限MB（既定256）。超えた分は古い順に削除 |
 | `BmlRenderer` | BMLレンダラー。`webview`（既定、WebView2）／`native`（自前レンダラー第1段階基盤: QuickJS-NG+Direct2Dオーバーレイを初期化。CSSカスケード/レイアウト/ペイント本体は未実装のためBML描画は当面WebView2経路。初期化失敗時はWebView2へフォールバック） |
 | `Html5MakerId` / `Html5ModelName` / `Html5BrowserVersion` | 受信機情報と既定User-Agentの組み立てに使う値 |
 | `Html5RefusedKeys` | HTML5アプリへ渡さないキー名（カンマ区切り。例: `VK_RED,VK_BLUE`） |
