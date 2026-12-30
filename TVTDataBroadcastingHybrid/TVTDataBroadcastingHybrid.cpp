@@ -12,6 +12,7 @@
 #include "InputDialog.h"
 #include "OneSeg.h"
 #include "EdcbCore.h"
+#include "BmlNativeRenderer.h"
 #include <shellapi.h>
 #include <psapi.h>
 #include <map>
@@ -530,6 +531,8 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     TVTest::ChannelInfo currentChannel = {};
     Status status;
     bool deferWebView = false;
+    // BML自前レンダラー第1段階基盤 (ini BmlRenderer=native時のみ生成)
+    std::unique_ptr<BmlNativeRenderer> bmlNativeRenderer;
     const int MAX_VOLUME = 100;
     int currentVolume = MAX_VOLUME;
     bool useTVTestVolume = true;
@@ -1943,6 +1946,7 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
                     });
                 }
             }
+            if (pThis->bmlNativeRenderer) { pThis->bmlNativeRenderer->Resize(); }
             RunGuarded(pThis->m_pApp, L"WM_TIMER/CheckDB4K", [pThis]() { pThis->CheckDB4K(); });
             RunGuarded(pThis->m_pApp, L"WM_TIMER/CheckReservations", [pThis]() { pThis->CheckReservations(); });
             RunGuarded(pThis->m_pApp, L"WM_TIMER/ApplyCaptionAudioMode", [pThis]() { pThis->ApplyCaptionAudioMode(); });
@@ -2385,6 +2389,31 @@ void CDataBroadcastingWV2::OnFilterGraphFinalize(TVTest::FilterGraphInfo* pInfo)
 
 void CDataBroadcastingWV2::InitWebView2()
 {
+    // BML自前レンダラー第1段階: ini BmlRenderer=native のときだけ
+    // QuickJS-NG + Direct2D基盤を初期化する。失敗時はWebView2へ
+    // フォールバックし、既定 (webview) では何もしない。
+    // CSSカスケード/レイアウト/ペイント本体は次段階で未実装のため、
+    // BML描画自体は当面WebView2経路が担う。
+    if (!this->bmlNativeRenderer &&
+        this->GetIniItem(L"BmlRenderer", L"webview") == L"native" &&
+        this->hContainerWnd)
+    {
+        auto renderer = std::make_unique<BmlNativeRenderer>();
+        std::wstring error;
+        if (renderer->Initialize(this->hContainerWnd, error))
+        {
+            this->bmlNativeRenderer = std::move(renderer);
+            this->m_pApp->AddLog(L"BML自前レンダラー基盤を初期化しました (第1段階)",
+                TVTest::LOG_TYPE_INFORMATION);
+            this->DiagLog(L"bml-native", L"initialized stage=1");
+        }
+        else
+        {
+            this->m_pApp->AddLog((L"BML自前レンダラー初期化失敗、WebView2へフォールバック: " + error).c_str(),
+                TVTest::LOG_TYPE_WARNING);
+            this->DiagLog(L"bml-native", L"init failed, fallback to webview: " + error);
+        }
+    }
     if (!this->hContainerWnd)
     {
         this->deferWebView = true;
@@ -3118,6 +3147,7 @@ void CDataBroadcastingWV2::Disable(bool finalize)
     // 生成中・遷移中のHTML5コールバックを世代トークンで無効化する。
     this->BumpHtml5Generation();
     this->html5StopRequested = true;
+    guarded(L"Disable/BmlNativeRenderer", [this]() { this->bmlNativeRenderer.reset(); });
     guarded(L"Disable/StopCompanion", [this]() { this->StopCompanion(); });
     this->cardIdPolling = false;
     // カードID読み取りスレッドを終了させる (hMessageWnd破棄より前)
