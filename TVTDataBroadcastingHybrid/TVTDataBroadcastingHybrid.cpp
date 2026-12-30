@@ -679,6 +679,30 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     std::atomic<bool> sdttNoticeEnabled{ true };
     std::atomic<uint64_t> lastSdttSectionKey{ 0 };
     std::atomic<ULONGLONG> lastSdttNoticeTick{ 0 };
+    // ルート証明書記述子 (DSM-CC DII内 descriptor_tag=0xCA) の診断。
+    // Html5Debug=1のときだけTSスレッドでDIIセクション (table_id 0x3B)
+    // をPIDごとに再構成し、debug.logへ記録する。証明書本体らしき長い
+    // データは長さと先頭64バイトまでしか出さない。無効時はatomicの
+    // 読み取り1回だけで素通りする。再構成状態はmutexで守る
+    // (クリアはUIスレッド、更新はTSスレッド)。
+    std::atomic<bool> rootCertDiagEnabled{ false };
+    struct RootCertDiagPartial
+    {
+        std::vector<BYTE> data;
+        size_t expected = 0; // セクション全体の長さ (3+section_length)。未確定は0
+        int lastContinuity = -1;
+    };
+    std::mutex rootCertDiagMutex;
+    std::unordered_map<WORD, RootCertDiagPartial> rootCertDiagPartials;
+    std::unordered_set<uint64_t> rootCertDiagSeen;
+    void RootCertDiagPacket(BYTE* packet);
+    // 以下2つはrootCertDiagMutex保持中に呼ぶこと。ログ行はlinesへ溜め、
+    // 呼び出し側がロック解放後に書き出す (TSスレッドを止めないため)。
+    void RootCertDiagAppend(WORD pid, const BYTE* data, size_t size, bool mayStartNew,
+        std::vector<std::wstring>& lines);
+    void RootCertDiagSection(WORD pid, const std::vector<BYTE>& section,
+        std::vector<std::wstring>& lines);
+    void ResetRootCertDiagState();
     // 外部端末連携 (既定では無効)
     std::atomic<bool> companionRunning{ false };
     std::thread companionThread;
@@ -918,9 +942,486 @@ bool CDataBroadcastingWV2::GetPluginInfo(TVTest::PluginInfo* pInfo)
     return true;
 }
 
+
+// ルート証明書記述子診断用の小物。いずれも境界チェック済みの
+// バッファに対してだけ使う。
+namespace
+{
+uint16_t RootCertDiagU16(const BYTE* p)
+{
+    return static_cast<uint16_t>((p[0] << 8) | p[1]);
+}
+
+uint32_t RootCertDiagU32(const BYTE* p)
+{
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16)
+        | (static_cast<uint32_t>(p[2]) << 8) | p[3];
+}
+
+std::wstring RootCertDiagHex(const BYTE* p, size_t size)
+{
+    static const wchar_t* digits = L"0123456789abcdef";
+    std::wstring result;
+    result.reserve(size * 2);
+    for (size_t i = 0; i < size; i++)
+    {
+        result += digits[p[i] >> 4];
+        result += digits[p[i] & 0x0f];
+    }
+    return result;
+}
+
+std::wstring RootCertDiagHexFixed(uint32_t value, int width)
+{
+    wchar_t buf[16] = {};
+    swprintf_s(buf, L"%0*x", width, value);
+    return buf;
+}
+
+// MPEG-2セクションのCRC-32 (多項式0x04C11DB7、初期値0xFFFFFFFF、
+// 反転・最終XORなし)。CRCバイトまで含めて計算すると0になる。
+uint32_t RootCertDiagCrc32(const BYTE* p, size_t size)
+{
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < size; i++)
+    {
+        crc ^= static_cast<uint32_t>(p[i]) << 24;
+        for (int bit = 0; bit < 8; bit++)
+        {
+            crc = (crc & 0x80000000u) ? ((crc << 1) ^ 0x04c11db7u) : (crc << 1);
+        }
+    }
+    return crc;
+}
+} // namespace
+
+void CDataBroadcastingWV2::ResetRootCertDiagState()
+{
+    std::lock_guard<std::mutex> lock(this->rootCertDiagMutex);
+    this->rootCertDiagPartials.clear();
+    this->rootCertDiagSeen.clear();
+}
+
+// 完成したDIIセクション1つを解釈し、ログ行をlinesへ追加する。
+// 同じ内容 (PID+セクション全体のハッシュ) は二度記録しない。
+void CDataBroadcastingWV2::RootCertDiagSection(WORD pid, const std::vector<BYTE>& section,
+    std::vector<std::wstring>& lines)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    auto mix = [&hash](BYTE value) {
+        hash ^= value;
+        hash *= 1099511628211ULL;
+    };
+    mix(static_cast<BYTE>(pid >> 8));
+    mix(static_cast<BYTE>(pid & 0xff));
+    for (BYTE value : section)
+    {
+        mix(value);
+    }
+    if (this->rootCertDiagSeen.count(hash))
+    {
+        return;
+    }
+    if (this->rootCertDiagSeen.size() >= 512)
+    {
+        // 長時間視聴で無限に溜めない。消した分は再び記録され得る。
+        this->rootCertDiagSeen.clear();
+    }
+    this->rootCertDiagSeen.insert(hash);
+
+    const std::wstring pidText = L"pid=0x" + RootCertDiagHexFixed(pid, 4);
+    auto headHex = [&section](size_t maxBytes) {
+        return RootCertDiagHex(section.data(), (std::min)(section.size(), maxBytes));
+    };
+    if (section.size() < 4 || RootCertDiagCrc32(section.data(), section.size()) != 0)
+    {
+        lines.push_back(pidText + L" sectionLength=" + std::to_wstring(section.size())
+            + L" crcError=1 headHex=" + headHex(32));
+        return;
+    }
+
+    const size_t end = section.size() - 4; // 末尾CRCを除く
+    size_t pos = 3;
+    std::vector<std::wstring> detailLines;
+    std::wstring descriptorTags;
+    int rootCertCount = 0;
+    auto parseFailed = [&](const wchar_t* stage) {
+        lines.push_back(pidText + L" sectionLength=" + std::to_wstring(section.size())
+            + L" parseError=1 stage=" + stage + L" headHex=" + headHex(32));
+    };
+    // 記述子列 (tag 1バイト + length 1バイト + 本体) を走査し、
+    // 0xCAだけ詳細行を作る。長さが範囲を越えたらfalse。
+    auto scanDescriptors = [&](size_t begin, size_t length, const std::wstring& where) -> bool {
+        size_t p = begin;
+        const size_t e = begin + length;
+        while (p + 2 <= e)
+        {
+            const BYTE tag = section[p];
+            const size_t descriptorLength = section[p + 1];
+            if (p + 2 + descriptorLength > e)
+            {
+                return false;
+            }
+            if (descriptorTags.size() < 200)
+            {
+                if (!descriptorTags.empty())
+                {
+                    descriptorTags += L",";
+                }
+                descriptorTags += RootCertDiagHexFixed(tag, 2);
+            }
+            if (tag == 0xca)
+            {
+                rootCertCount++;
+                const BYTE* body = section.data() + p + 2;
+                const bool generic = descriptorLength >= 1 && (body[0] & 0x80) != 0;
+                std::wstring interpretation;
+                if (descriptorLength == 0)
+                {
+                    interpretation = L"empty";
+                }
+                else if (generic && (descriptorLength - 1) % 8 == 0)
+                {
+                    // 汎用ルート証明書: 先頭1バイトの後に
+                    // rootCertificateId(4B)+rootCertificateVersion(4B) の繰り返し
+                    interpretation = L"idVersionPairs=";
+                    for (size_t i = 1; i + 8 <= descriptorLength; i += 8)
+                    {
+                        if (i > 1)
+                        {
+                            interpretation += L",";
+                        }
+                        interpretation += L"(id=0x" + RootCertDiagHexFixed(RootCertDiagU32(body + i), 8)
+                            + L",version=0x" + RootCertDiagHexFixed(RootCertDiagU32(body + i + 4), 8) + L")";
+                    }
+                    if (descriptorLength == 1)
+                    {
+                        interpretation += L"(none)";
+                    }
+                }
+                else if (generic)
+                {
+                    interpretation = L"generic but (length-1)%8="
+                        + std::to_wstring((descriptorLength - 1) % 8)
+                        + L", not id/version pairs";
+                }
+                else
+                {
+                    interpretation = L"non-generic reserved/other";
+                    if (body[0] == 0x30)
+                    {
+                        interpretation += L" firstByte=0x30 (DER SEQUENCE-like)";
+                    }
+                }
+                // 本体らしき長いデータでも先頭64バイトまでしか出さない
+                const size_t headBytes = (std::min)(descriptorLength, static_cast<size_t>(64));
+                detailLines.push_back(pidText + L" where=" + where
+                    + L" descriptorTag=0xca descriptorLength=" + std::to_wstring(descriptorLength)
+                    + L" generic=" + (generic ? L"1" : L"0")
+                    + L" firstByte=0x" + (descriptorLength >= 1 ? RootCertDiagHexFixed(body[0], 2) : std::wstring(L"--"))
+                    + L" headBytes=" + std::to_wstring(headBytes)
+                    + (descriptorLength > headBytes ? L" truncated=1" : L"")
+                    + L" headHex=" + RootCertDiagHex(body, headBytes)
+                    + L" interpretation=" + interpretation);
+            }
+            p += 2 + descriptorLength;
+        }
+        return p == e;
+    };
+
+    // セクションヘッダ: table_id_extension(2) version等(1)
+    // section_number(1) last_section_number(1)
+    if (pos + 5 > end)
+    {
+        parseFailed(L"sectionHeader");
+        return;
+    }
+    const uint16_t tableIdExtension = RootCertDiagU16(section.data() + pos);
+    const int versionNumber = (section[pos + 2] >> 1) & 0x1f;
+    const int sectionNumber = section[pos + 3];
+    const int lastSectionNumber = section[pos + 4];
+    pos += 5;
+    // DSM-CCメッセージ・ヘッダ: protocolDiscriminator(1) dsmccType(1)
+    // messageId(2) transactionId(4) reserved(1) adaptationLength(1)
+    // messageLength(2) adaptation...
+    if (pos + 12 > end)
+    {
+        parseFailed(L"dsmccHeader");
+        return;
+    }
+    const BYTE protocolDiscriminator = section[pos];
+    const uint16_t messageId = RootCertDiagU16(section.data() + pos + 2);
+    const size_t adaptationLength = section[pos + 9];
+    const size_t messageLength = RootCertDiagU16(section.data() + pos + 10);
+    pos += 12;
+    if (protocolDiscriminator != 0x11 || messageLength < adaptationLength
+        || pos + messageLength > end)
+    {
+        parseFailed(L"dsmccHeader");
+        return;
+    }
+    const size_t messageEnd = pos + messageLength;
+    pos += adaptationLength;
+    // DII本体: downloadId(4) blockSize(2) windowSize(1) ackPeriod(1)
+    // tCDownloadWindow(4) tCDownloadScenario(4)
+    // compatibilityDescriptorLength(2) compatibilityDescriptor...
+    if (pos + 18 > messageEnd)
+    {
+        parseFailed(L"diiBody");
+        return;
+    }
+    const uint32_t downloadId = RootCertDiagU32(section.data() + pos);
+    const size_t compatibilityLength = RootCertDiagU16(section.data() + pos + 16);
+    pos += 18;
+    if (pos + compatibilityLength > messageEnd)
+    {
+        parseFailed(L"compatibilityDescriptor");
+        return;
+    }
+    pos += compatibilityLength;
+    if (pos + 2 > messageEnd)
+    {
+        parseFailed(L"numberOfModules");
+        return;
+    }
+    const int numberOfModules = RootCertDiagU16(section.data() + pos);
+    pos += 2;
+    for (int i = 0; i < numberOfModules; i++)
+    {
+        // moduleId(2) moduleSize(4) moduleVersion(1) moduleInfoLength(1)
+        if (pos + 8 > messageEnd)
+        {
+            parseFailed(L"module");
+            return;
+        }
+        const uint16_t moduleId = RootCertDiagU16(section.data() + pos);
+        const size_t moduleInfoLength = section[pos + 7];
+        pos += 8;
+        if (pos + moduleInfoLength > messageEnd
+            || !scanDescriptors(pos, moduleInfoLength,
+                L"moduleInfo moduleId=0x" + RootCertDiagHexFixed(moduleId, 4)))
+        {
+            parseFailed(L"moduleInfo");
+            return;
+        }
+        pos += moduleInfoLength;
+    }
+    if (pos + 2 > messageEnd)
+    {
+        parseFailed(L"privateDataLength");
+        return;
+    }
+    const size_t privateDataLength = RootCertDiagU16(section.data() + pos);
+    pos += 2;
+    if (pos + privateDataLength > messageEnd
+        || !scanDescriptors(pos, privateDataLength, L"privateData"))
+    {
+        parseFailed(L"privateData");
+        return;
+    }
+
+    // 0xCAが無いDIIも、経路が生きている証拠として1回だけ残す
+    lines.push_back(pidText + L" sectionLength=" + std::to_wstring(section.size())
+        + L" tableIdExtension=0x" + RootCertDiagHexFixed(tableIdExtension, 4)
+        + L" version=" + std::to_wstring(versionNumber)
+        + L" section=" + std::to_wstring(sectionNumber) + L"/" + std::to_wstring(lastSectionNumber)
+        + L" messageId=0x" + RootCertDiagHexFixed(messageId, 4)
+        + L" downloadId=0x" + RootCertDiagHexFixed(downloadId, 8)
+        + L" modules=" + std::to_wstring(numberOfModules)
+        + L" descriptorTags=[" + descriptorTags + L"]"
+        + L" rootCertDescriptors=" + std::to_wstring(rootCertCount));
+    lines.insert(lines.end(), detailLines.begin(), detailLines.end());
+}
+
+// TSペイロードの断片をPIDごとの再構成バッファへ足す。
+// mayStartNewがtrueのときだけ、新しいセクションの開始を許す
+// (table_id 0x3B以外は追わないので、DSM-CC DIIのPIDだけが残る)。
+void CDataBroadcastingWV2::RootCertDiagAppend(WORD pid, const BYTE* data, size_t size,
+    bool mayStartNew, std::vector<std::wstring>& lines)
+{
+    size_t pos = 0;
+    while (pos < size)
+    {
+        auto it = this->rootCertDiagPartials.find(pid);
+        if (it == this->rootCertDiagPartials.end())
+        {
+            if (!mayStartNew)
+            {
+                return;
+            }
+            while (pos < size && data[pos] == 0xff)
+            {
+                pos++; // スタッフィング
+            }
+            if (pos >= size || data[pos] != 0x3b)
+            {
+                return;
+            }
+            it = this->rootCertDiagPartials.emplace(pid, RootCertDiagPartial{}).first;
+        }
+        auto& partial = it->second;
+        size_t want;
+        if (partial.expected == 0)
+        {
+            want = (std::min)(3 - partial.data.size(), size - pos);
+        }
+        else
+        {
+            want = (std::min)(partial.expected - partial.data.size(), size - pos);
+        }
+        partial.data.insert(partial.data.end(), data + pos, data + pos + want);
+        pos += want;
+        if (partial.expected == 0 && partial.data.size() == 3)
+        {
+            const size_t sectionLength = ((partial.data[1] & 0x0f) << 8) | partial.data[2];
+            if (sectionLength < 4 || sectionLength > 4093)
+            {
+                this->rootCertDiagPartials.erase(it);
+                return;
+            }
+            partial.expected = 3 + sectionLength;
+        }
+        if (partial.expected != 0 && partial.data.size() >= partial.expected)
+        {
+            std::vector<BYTE> section = std::move(partial.data);
+            this->rootCertDiagPartials.erase(it);
+            this->RootCertDiagSection(pid, section, lines);
+            if (!mayStartNew)
+            {
+                return;
+            }
+            // 同じパケットに次のセクションが詰まっていれば続けて読む
+        }
+        else if (pos >= size)
+        {
+            return; // 続きのパケット待ち
+        }
+        // ヘッダ3バイトを読んだ直後など、同じ断片内に残りがあれば続ける
+    }
+}
+
+// TSパケット1つ分。Html5Debug=1のときだけStreamCallbackから呼ばれる。
+void CDataBroadcastingWV2::RootCertDiagPacket(BYTE* packet)
+{
+    if (!packet || packet[0] != 0x47 || (packet[1] & 0x80))
+    {
+        return; // 同期外れ・TEI
+    }
+    const WORD pid = static_cast<WORD>(((packet[1] << 8) | packet[2]) & 0x1fff);
+    if (pid == 0x1fff)
+    {
+        return; // ヌルパケット
+    }
+    const bool pusi = (packet[1] & 0x40) != 0;
+    const int adaptationControl = (packet[3] >> 4) & 0x03;
+    if (adaptationControl == 0 || adaptationControl == 2)
+    {
+        return; // ペイロードなし
+    }
+    const int continuity = packet[3] & 0x0f;
+    size_t offset = 4;
+    if (adaptationControl == 3)
+    {
+        offset += 1 + packet[4];
+        if (offset >= 188)
+        {
+            return;
+        }
+    }
+    std::vector<std::wstring> lines;
+    {
+        std::lock_guard<std::mutex> lock(this->rootCertDiagMutex);
+        auto it = this->rootCertDiagPartials.find(pid);
+        if (!pusi)
+        {
+            if (it == this->rootCertDiagPartials.end())
+            {
+                return; // DII再構成中のPID以外はここで終わる
+            }
+            if (it->second.lastContinuity >= 0)
+            {
+                if (continuity == it->second.lastContinuity)
+                {
+                    return; // 重複パケット
+                }
+                if (continuity != ((it->second.lastContinuity + 1) & 0x0f))
+                {
+                    this->rootCertDiagPartials.erase(it); // 欠落。再送を待つ
+                    return;
+                }
+            }
+            this->RootCertDiagAppend(pid, packet + offset, 188 - offset, false, lines);
+        }
+        else
+        {
+            const size_t pointer = packet[offset];
+            const size_t sectionStart = offset + 1 + pointer;
+            if (sectionStart > 188)
+            {
+                if (it != this->rootCertDiagPartials.end())
+                {
+                    this->rootCertDiagPartials.erase(it);
+                }
+                return;
+            }
+            if (it != this->rootCertDiagPartials.end()
+                && it->second.lastContinuity >= 0
+                && continuity == it->second.lastContinuity)
+            {
+                return; // 重複パケット
+            }
+            if (pointer > 0 && it != this->rootCertDiagPartials.end())
+            {
+                if (it->second.lastContinuity >= 0
+                    && continuity != ((it->second.lastContinuity + 1) & 0x0f))
+                {
+                    this->rootCertDiagPartials.erase(it);
+                }
+                else
+                {
+                    // pointer_fieldの分だけ前セクションの残りを足す
+                    this->RootCertDiagAppend(pid, packet + offset + 1, pointer, false, lines);
+                    // ここで終わらなかった分は壊れているので捨てる
+                    this->rootCertDiagPartials.erase(pid);
+                }
+            }
+            else if (it != this->rootCertDiagPartials.end())
+            {
+                // 新セクション開始で前のは未完成のまま破棄
+                this->rootCertDiagPartials.erase(it);
+            }
+            if (sectionStart < 188)
+            {
+                this->RootCertDiagAppend(pid, packet + sectionStart, 188 - sectionStart, true, lines);
+            }
+        }
+        auto remaining = this->rootCertDiagPartials.find(pid);
+        if (remaining != this->rootCertDiagPartials.end())
+        {
+            remaining->second.lastContinuity = continuity;
+        }
+    }
+    for (const auto& line : lines)
+    {
+        this->DiagLog(L"rootCertDiag", line);
+    }
+}
+
 BOOL CALLBACK CDataBroadcastingWV2::StreamCallback(BYTE* pData, void* pClientData)
 {
     auto pThis = (CDataBroadcastingWV2*)pClientData;
+    // ルート証明書記述子 (0xCA) の診断。Html5Debug=1のときだけ。
+    // 診断側の例外でTS処理を止めない。
+    if (pThis->rootCertDiagEnabled.load(std::memory_order_relaxed))
+    {
+        try
+        {
+            pThis->RootCertDiagPacket(pData);
+        }
+        catch (...)
+        {
+        }
+    }
     // SDTT (table_id 0xC3、PID 0x0028) のセクション開始だけを軽く検出して
     // 通知する。ダウンロードの実行はしない。パケット自体は従来どおり
     // キューへ流し、破棄もしない。SdttNotice=0で無効。
@@ -1067,6 +1568,7 @@ bool CDataBroadcastingWV2::OnServiceUpdate()
     {
         this->currentServiceIsOneSeg = false;
         this->packetQueue.clear();
+        this->ResetRootCertDiagState();
         // サービスが変われば手動終了の抑止は解除し、旧サービスの
         // 生成中コールバックは世代トークンで無効化する。
         // 付随処理は個別分離し、どれが失敗しても後段のTune()を止めない。
@@ -1351,6 +1853,9 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
             RunGuarded(pThis->m_pApp, L"WM_TIMER/SdttNotice", [pThis]() {
                 pThis->sdttNoticeEnabled = BroadcastSettings::ParseBroadcastBool(
                     pThis->GetIniItem(L"SdttNotice", L"1"), true);
+            });
+            RunGuarded(pThis->m_pApp, L"WM_TIMER/RootCertDiag", [pThis]() {
+                pThis->rootCertDiagEnabled = pThis->GetIniItem(L"Html5Debug", 0) != 0;
             });
             RunGuarded(pThis->m_pApp, L"WM_TIMER/CheckDB4K", [pThis]() { pThis->CheckDB4K(); });
             RunGuarded(pThis->m_pApp, L"WM_TIMER/CheckReservations", [pThis]() { pThis->CheckReservations(); });
@@ -2560,6 +3065,7 @@ void CDataBroadcastingWV2::Disable(bool finalize)
             }
         }
     });
+    guarded(L"Disable/ResetRootCertDiag", [this]() { this->ResetRootCertDiagState(); });
     this->oneSegWindow = nullptr;
     guarded(L"Disable/DestroyRemoteWindow", [this]() {
         if (this->hRemoteWnd)
@@ -2700,6 +3206,8 @@ bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
         }
         this->sdttNoticeEnabled = BroadcastSettings::ParseBroadcastBool(
             this->GetIniItem(L"SdttNotice", L"1"), true);
+        this->rootCertDiagEnabled = this->GetIniItem(L"Html5Debug", 0) != 0;
+        this->ResetRootCertDiagState();
         m_pApp->SetStreamCallback(0, StreamCallback, this);
         m_pApp->SetWindowMessageCallback(WindowMessageCallback, this);
         if (this->useTVTestVolume)
