@@ -2450,7 +2450,7 @@ HRESULT CDataBroadcastingWV2::Proxy(ICoreWebView2WebResourceRequestedEventArgs* 
     }
     else if (startStage && startStage[0])
     {
-        this->DiagLog(L"proxy", L"request-started-via-fallback " + diagMethod + L" " + diagUrl
+        this->DiagLog(L"proxy", L"request-started-with-warning " + diagMethod + L" " + diagUrl
             + L" stage=" + startStage
             + L" winhttpError=" + std::to_wstring(startError));
     }
