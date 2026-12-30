@@ -126,6 +126,7 @@ EnableHybridcast=1
 | `CompanionDiscovery` | 1で外部端末向けの発見応答を有効化 |
 | `CompanionAdvertiseAddress` | 発見応答で知らせるアドレス（未設定時は実アドレスを自動解決） |
 | `ProxyIgnoreCertificateErrors` | 1でBML通信プロキシの証明書検証を無効化（既定0=検証あり。自己署名等で必要な場合のみ） |
+| `ProxyBroadcastRootCert` | 放送系プライベートルート証明書による検証（既定1）。TLSが不明なCA（INVALID_CA）のみで失敗した場合、サーバー証明書チェーンを公式公開のルート／中間CA証明書（Cybertrust Japan Private Root／Private CA G1）で検証し、ホスト名・有効期限・用途も確認できた場合だけ、不明CAエラーのみ無視して1回再試行します。0で無効化 |
 | `Html5ServiceVersion` | User-Agentのサービス版数（未設定時は従来互換の値） |
 | `BmlUserAgent` / `AitUserAgent` | BML双方向通信／XML-AIT取得のUser-Agent上書き（空=既定の組み立て） |
 | `BmlAccept` / `AitAccept` | BML双方向通信／XML-AIT取得のAccept上書き（空=既定） |
@@ -227,6 +228,8 @@ BS4K（新4K）のデータ放送を表示するには、MMT/TLV を扱える Bo
 ## ライセンス
 
 MIT License（[LICENSE](LICENSE)）。Copyright (c) 2022 otya ほかコントリビュータ。
+
+放送系プライベートルート検証に使うルート／中間CA証明書（Cybertrust Japan Private Root／Cybertrust Japan Private CA G1）は、サイバートラスト公式リポジトリ（https://www.cybertrust.ne.jp/pvt/ ）で公開ダウンロードされている公開CA証明書で、同ページが「クライアント環境にあらかじめ登録する必要があります」と案内しているものです。秘密鍵は含みません。同梱はその登録に相当します。失効確認はキャッシュのみ（ネットワーク取得なし）で、失効状態不明は許容します。このCAは設計上SHA-1署名のため、弱い署名であること自体は許容し、チェーンの署名検証・有効期限・ホスト名・用途・ルートのサムプリント一致を必須とします。
 
 ### 既定動作の変更点（監査修正）
 
