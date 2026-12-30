@@ -1,5 +1,19 @@
 ﻿#include "pch.h"
 #include "proxy.h"
+#include <wincrypt.h>
+
+#pragma comment(lib, "crypt32.lib")
+
+// WinHttpSetTimeouts values (resolve/connect/send/receive, ms).
+// Logged on failure so a timeout can be told apart from a
+// certificate error. Keep in sync with ProxySession's constructor.
+namespace
+{
+    constexpr int kTimeoutResolveMs = 10000;
+    constexpr int kTimeoutConnectMs = 15000;
+    constexpr int kTimeoutSendMs = 30000;
+    constexpr int kTimeoutReceiveMs = 30000;
+}
 
 // 放送系IP通信 (BML双方向通信・XML-AITプル取得) の既定ヘッダ
 // 実機形式に寄せた汎用表記で、特定のメーカー名・機種名は含めない。
@@ -81,6 +95,83 @@ namespace
         }
         return false;
     }
+
+    std::wstring HexDword(DWORD value)
+    {
+        wchar_t buf[16];
+        swprintf_s(buf, L"0x%08lx", (unsigned long)value);
+        return buf;
+    }
+
+    // Decode WINHTTP_CALLBACK_STATUS_SECURE_FAILURE flags.
+    std::wstring SecureFailureFlagNames(DWORD flags)
+    {
+        std::wstring names;
+        auto add = [&names](const wchar_t* name) {
+            if (!names.empty()) { names += L"|"; }
+            names += name;
+        };
+        if (flags & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED) { add(L"CERT_REV_FAILED"); }
+        if (flags & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT) { add(L"INVALID_CERT"); }
+        if (flags & WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED) { add(L"CERT_REVOKED"); }
+        if (flags & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA) { add(L"INVALID_CA"); }
+        if (flags & WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID) { add(L"CERT_CN_INVALID"); }
+        if (flags & WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID) { add(L"CERT_DATE_INVALID"); }
+        if (flags & WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE) { add(L"CERT_WRONG_USAGE"); }
+        if (flags & WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR) { add(L"SECURITY_CHANNEL_ERROR"); }
+        return names.empty() ? std::wstring(L"none") : names;
+    }
+
+    std::wstring FileTimeToIso(const FILETIME& ft)
+    {
+        SYSTEMTIME st = {};
+        if (!FileTimeToSystemTime(&ft, &st))
+        {
+            return L"?";
+        }
+        wchar_t buf[32];
+        swprintf_s(buf, L"%04d-%02d-%02dT%02d:%02d:%02dZ",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        return buf;
+    }
+
+    // Certificate metadata only: subject/issuer simple names, validity
+    // period and SHA-1 thumbprint. The certificate body is never logged.
+    std::wstring CertMetadata(PCCERT_CONTEXT cert)
+    {
+        std::wstring result;
+        wchar_t name[256];
+        if (CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, name, 256))
+        {
+            result += L" certSubject=\"";
+            result += name;
+            result += L"\"";
+        }
+        if (CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_NAME_ISSUER_FLAG, nullptr, name, 256))
+        {
+            result += L" certIssuer=\"";
+            result += name;
+            result += L"\"";
+        }
+        if (cert->pCertInfo)
+        {
+            result += L" certNotBefore=" + FileTimeToIso(cert->pCertInfo->NotBefore);
+            result += L" certNotAfter=" + FileTimeToIso(cert->pCertInfo->NotAfter);
+        }
+        BYTE hash[20];
+        DWORD hashSize = sizeof(hash);
+        if (CertGetCertificateContextProperty(cert, CERT_HASH_PROP_ID, hash, &hashSize))
+        {
+            result += L" certThumbprint=";
+            for (DWORD i = 0; i < hashSize; i++)
+            {
+                wchar_t buf[4];
+                swprintf_s(buf, L"%02x", hash[i]);
+                result += buf;
+            }
+        }
+        return result;
+    }
 }
 
 ProxyRequest::ProxyRequest
@@ -104,6 +195,64 @@ void CALLBACK ProxyRequest::StaticAsyncCallback(HINTERNET hInternet, DWORD_PTR d
     }
 }
 
+void ProxyRequest::DiagStage(const wchar_t* stage)
+{
+    this->diagLastStage = stage;
+    this->diagLastStageTick = GetTickCount64();
+}
+
+// One diagnostic line per failed request (Html5Debug sink decides
+// whether it is written). Distinguishes certificate verification
+// failure (secureFailure flags / cert metadata) from a slow link
+// (stage timings against the configured timeouts).
+void ProxyRequest::LogFailureDetail(DWORD error, const wchar_t* stage)
+{
+    if (!this->diagLogger || this->diagFailureLogged)
+    {
+        return;
+    }
+    this->diagFailureLogged = true;
+    auto now = GetTickCount64();
+    std::wstring line = L"tls-diag host=" + this->diagHost
+        + L" https=" + std::to_wstring(this->diagHttps ? 1 : 0)
+        + L" stage=" + stage
+        + L" winhttpError=" + std::to_wstring(error)
+        + L" elapsedMs=" + std::to_wstring((unsigned long long)(now - this->diagStartTick))
+        + L" lastStage=" + this->diagLastStage
+        + L" lastStageElapsedMs=" + std::to_wstring((unsigned long long)(now - this->diagLastStageTick))
+        + L" secureFailureFlags=" + HexDword(this->diagSecureFailureFlags)
+        + L" secureFailure=" + SecureFailureFlagNames(this->diagSecureFailureFlags)
+        + L" timeoutsMs=resolve:" + std::to_wstring(kTimeoutResolveMs)
+        + L",connect:" + std::to_wstring(kTimeoutConnectMs)
+        + L",send:" + std::to_wstring(kTimeoutSendMs)
+        + L",receive:" + std::to_wstring(kTimeoutReceiveMs);
+    if (this->diagHttps && this->request)
+    {
+        DWORD securityFlags = 0;
+        DWORD flagsSize = sizeof(securityFlags);
+        if (WinHttpQueryOption(this->request, WINHTTP_OPTION_SECURITY_FLAGS, &securityFlags, &flagsSize))
+        {
+            line += L" securityFlags=" + HexDword(securityFlags);
+        }
+        else
+        {
+            line += L" securityFlagsQueryError=" + std::to_wstring(GetLastError());
+        }
+        PCCERT_CONTEXT cert = nullptr;
+        DWORD certSize = sizeof(cert);
+        if (WinHttpQueryOption(this->request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &certSize) && cert)
+        {
+            line += CertMetadata(cert);
+            CertFreeCertificateContext(cert);
+        }
+        else
+        {
+            line += L" certContextQueryError=" + std::to_wstring(GetLastError());
+        }
+    }
+    this->diagLogger(line);
+}
+
 void ProxyRequest::Fail(DWORD error)
 {
     if (this->completed)
@@ -114,6 +263,7 @@ void ProxyRequest::Fail(DWORD error)
     {
         error = GetLastError();
     }
+    LogFailureDetail(error, L"async-error");
     auto callback = std::exchange(errorCallback, nullptr);
     if (callback)
     {
@@ -126,8 +276,50 @@ void ProxyRequest::AsyncCallback(HINTERNET hInternet, DWORD dwInternetStatus, LP
 {
     switch (dwInternetStatus)
     {
+    case WINHTTP_CALLBACK_STATUS_RESOLVING_NAME:
+        DiagStage(L"resolving-name");
+        break;
+    case WINHTTP_CALLBACK_STATUS_NAME_RESOLVED:
+        DiagStage(L"name-resolved");
+        break;
+    case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
+        DiagStage(L"connecting");
+        break;
+    case WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER:
+        DiagStage(L"connected");
+        break;
+    case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
+        DiagStage(L"sending-request");
+        break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_SENT:
+        DiagStage(L"request-sent");
+        break;
+    case WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE:
+        DiagStage(L"receiving-response");
+        break;
+    case WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED:
+        DiagStage(L"response-received");
+        break;
+    case WINHTTP_CALLBACK_STATUS_SECURE_FAILURE:
+    {
+        if (lpvStatusInformation && dwStatusInformationLength >= sizeof(DWORD))
+        {
+            this->diagSecureFailureFlags = *(DWORD*)lpvStatusInformation;
+        }
+        DiagStage(L"secure-failure");
+        if (this->diagLogger)
+        {
+            auto now = GetTickCount64();
+            this->diagLogger(L"tls-diag secure-failure host=" + this->diagHost
+                + L" elapsedMs=" + std::to_wstring((unsigned long long)(now - this->diagStartTick))
+                + L" secureFailureFlags=" + HexDword(this->diagSecureFailureFlags)
+                + L" secureFailure=" + SecureFailureFlagNames(this->diagSecureFailureFlags));
+        }
+        break;
+    }
     case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
     {
+        DiagStage(L"send-complete");
         if (!WinHttpReceiveResponse(hInternet, nullptr))
         {
             Fail();
@@ -137,6 +329,7 @@ void ProxyRequest::AsyncCallback(HINTERNET hInternet, DWORD dwInternetStatus, LP
     }
     case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
     {
+        DiagStage(L"headers-available");
         if (!WinHttpQueryDataAvailable(hInternet, nullptr))
         {
             Fail();
@@ -300,6 +493,11 @@ bool ProxyRequest::RequestAsync
         return fail(L"open-request");
     }
     std::unique_ptr<ProxyRequest> preq(new ProxyRequest(connect, request, std::move(attemptErrorCallback), std::move(attemptCallback), std::move(attemptPayload)));
+    preq->diagLogger = session.GetDiagLogger();
+    preq->diagHost = hostName;
+    preq->diagHttps = https;
+    preq->diagStartTick = GetTickCount64();
+    preq->diagLastStageTick = preq->diagStartTick;
     // 証明書検証は既定で有効。iniで明示的に許可された場合
     // (ProxyIgnoreCertificateErrors=1) のみ検証を無効化する
     if (https && session.GetIgnoreCertificateErrors())
@@ -310,7 +508,7 @@ bool ProxyRequest::RequestAsync
             return fail(L"security-flags");
         }
     }
-    if (WinHttpSetStatusCallback(request, StaticAsyncCallback, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
+    if (WinHttpSetStatusCallback(request, StaticAsyncCallback, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
     {
         return fail(L"status-callback");
     }
@@ -381,6 +579,10 @@ bool ProxyRequest::RequestAsync
         payloadSize == 0 ? WINHTTP_NO_REQUEST_DATA : preq->payload.data(),
         (DWORD)payloadSize, (DWORD)payloadSize, (DWORD_PTR)preq.get()))
     {
+        auto sendError = GetLastError();
+        preq->DiagStage(L"send-request-sync");
+        preq->LogFailureDetail(sendError, L"send-request-sync");
+        SetLastError(sendError);
         return fail(L"send-request");
     }
     // AsyncCallback中でdelete thisされる
@@ -442,7 +644,7 @@ ProxySession::ProxySession()
     {
         if (handle)
         {
-            WinHttpSetTimeouts(handle, 10000, 15000, 30000, 30000);
+            WinHttpSetTimeouts(handle, kTimeoutResolveMs, kTimeoutConnectMs, kTimeoutSendMs, kTimeoutReceiveMs);
         }
     }
 }
@@ -467,6 +669,16 @@ HINTERNET ProxySession::GetSession()
 HINTERNET ProxySession::GetDirectSession()
 {
     return this->directSession;
+}
+
+void ProxySession::SetDiagLogger(std::function<void(const std::wstring&)> logger)
+{
+    this->diagLogger = std::move(logger);
+}
+
+std::function<void(const std::wstring&)> ProxySession::GetDiagLogger() const
+{
+    return this->diagLogger;
 }
 
 void ProxySession::SetIgnoreCertificateErrors(bool ignore)
