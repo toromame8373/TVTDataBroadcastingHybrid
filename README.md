@@ -117,6 +117,7 @@ EnableHybridcast=1
 | `Html5KeyCodes` / `Html5KeySetValues` | リモコンキーコードの上書き |
 | `BroadcastObjectTypes` | 放送映像objectとして扱うMIMEタイプ |
 | `Html5Debug` | 1でHTML5エンジンのDevToolsとログを有効化 |
+| `BmlRenderer` | BMLレンダラー。`webview`（既定、WebView2）／`native`（自前レンダラー第1段階基盤: QuickJS-NG+Direct2Dオーバーレイを初期化。CSSカスケード/レイアウト/ペイント本体は未実装のためBML描画は当面WebView2経路。初期化失敗時はWebView2へフォールバック） |
 | `Html5MakerId` / `Html5ModelName` / `Html5BrowserVersion` | 受信機情報と既定User-Agentの組み立てに使う値 |
 | `Html5RefusedKeys` | HTML5アプリへ渡さないキー名（カンマ区切り。例: `VK_RED,VK_BLUE`） |
 | `Html5EventMask` | イベント購読マスク（1=即時、2=NPT、4=ESイベント） |
@@ -228,6 +229,8 @@ BS4K（新4K）のデータ放送を表示するには、MMT/TLV を扱える Bo
 ## ライセンス
 
 MIT License（[LICENSE](LICENSE)）。Copyright (c) 2022 otya ほかコントリビュータ。
+
+BML自前レンダラー基盤に QuickJS-NG v0.19.0（MIT、`TVTDataBroadcastingHybrid/thirdparty/quickjs/`、LICENSE同梱）を amalgam 形式で組み込んでいます。
 
 放送系プライベートルート検証に使うルート／中間CA証明書（Cybertrust Japan Private Root／Cybertrust Japan Private CA G1）は、サイバートラスト公式リポジトリ（https://www.cybertrust.ne.jp/pvt/ ）で公開ダウンロードされている公開CA証明書で、同ページが「クライアント環境にあらかじめ登録する必要があります」と案内しているものです。秘密鍵は含みません。同梱はその登録に相当します。失効確認はキャッシュのみ（ネットワーク取得なし）で、失効状態不明は許容します。このCAは設計上SHA-1署名のため、弱い署名であること自体は許容し、チェーンの署名検証・有効期限・ホスト名・用途・ルートのサムプリント一致を必須とします。
 
