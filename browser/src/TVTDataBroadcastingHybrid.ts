@@ -21,6 +21,26 @@ function postMessage(message: FromWebViewMessage): void {
     window.chrome.webview.postMessage(message);
 }
 
+// 診断ログ (native側でHtml5Debug=1のときだけdebug.logへ記録される)。
+// 同じ内容の連投は抑制する。URLはクエリを落として送る。
+const diagLastSent = new Map<string, number>();
+function diagLog(category: string, text: string): void {
+    const line = `${category}: ${text}`.slice(0, 1000);
+    const now = Date.now();
+    if (now - (diagLastSent.get(line) ?? 0) < 5000) {
+        return;
+    }
+    diagLastSent.set(line, now);
+    try {
+        window.chrome.webview.postMessage({ type: "diagLog", text: line });
+    } catch {
+    }
+}
+function diagStripUrl(url: string): string {
+    const pos = url.search(/[?#]/);
+    return pos < 0 ? url : url.slice(0, pos);
+}
+
 // 初期化途中の例外でメッセージを取りこぼさないよう、リスナは
 // 最初に登録して初期化完了までキューに溜める。
 type WebViewMessageHandler = (data: ToWebViewMessage, reply: (data: FromWebViewMessage) => void) => void;
@@ -396,7 +416,9 @@ const apiIP: IP = {
         return 403;
     },
     isIPConnected() {
-        return (networkEnabled && !isRecord) ? 1 : 0;
+        const result = (networkEnabled && !isRecord) ? 1 : 0;
+        diagLog("isIPConnected", `result=${result} networkEnabled=${networkEnabled} isRecord=${isRecord}`);
+        return result;
     },
     async transmitTextDataOverIP(uri, body) {
         if (!(networkEnabled && !isRecord)) {
@@ -529,19 +551,24 @@ function aitToMessage(app: Html5Application, ait: Html5AIT) {
 const aitHost = new AITControlledAppHost({
     async fetchXMLAIT(uri) {
         if (!(networkEnabled && !isRecord && html5Enabled)) {
+            diagLog("ait", `fetchXMLAIT blocked networkEnabled=${networkEnabled} isRecord=${isRecord} html5Enabled=${html5Enabled} uri=${diagStripUrl(uri)}`);
             return null;
         }
+        diagLog("ait", `fetchXMLAIT start uri=${diagStripUrl(uri)}`);
         try {
             const res = await window.fetch("https://tvtdatabroadcastinghybrid-api.invalid/api/get/" + uri, { method: "GET" });
+            diagLog("ait", `fetchXMLAIT status=${res.status} uri=${diagStripUrl(uri)}`);
             if (!res.ok) {
                 return null;
             }
             return await res.text();
-        } catch {
+        } catch (e) {
+            diagLog("ait", `fetchXMLAIT error ${String(e)} uri=${diagStripUrl(uri)}`);
             return null;
         }
     },
     launch(app, ait) {
+        diagLog("ait", `launch requested html5Enabled=${html5Enabled} networkEnabled=${networkEnabled} isRecord=${isRecord} url=${diagStripUrl(app.url ?? "")} controlCode=${app.controlCode} applicationType=${app.applicationType}`);
         if (!html5Enabled) {
             return false;
         }
@@ -610,6 +637,7 @@ function processBroadcastAIT() {
         return;
     }
     if (!html5AutoStartBroadcastAIT || !(networkEnabled && !isRecord)) {
+        diagLog("ait", `broadcast AUTOSTART skipped autoStart=${html5AutoStartBroadcastAIT} networkEnabled=${networkEnabled} isRecord=${isRecord} applications=${ait.applications.length}`);
         return;
     }
     const autostart = ait.applications
@@ -1163,6 +1191,7 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         }
     } else if (data.type === "enableNetwork") {
         networkEnabled = data.enable;
+        diagLog("network", `enableNetwork=${networkEnabled} isRecord=${isRecord}`);
     } else if (data.type === "changeInput") {
         changeCallback?.(data.value);
         changeCallback = undefined;
@@ -1182,6 +1211,7 @@ function onWebViewMessage(data: ToWebViewMessage, reply: (data: FromWebViewMessa
         cardIdHex = data.value;
     } else if (data.type === "html5Config") {
         html5Enabled = data.enabled;
+        diagLog("html5", `html5Config enabled=${html5Enabled} autoStartBroadcastAIT=${data.autoStartBroadcastAIT}`);
         html5AutoStartBroadcastAIT = data.autoStartBroadcastAIT;
         residentAppVersion = data.residentAppVersion ?? {};
         browserVersion = data.browserVersion ?? browserVersion;
