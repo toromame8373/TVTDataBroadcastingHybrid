@@ -161,6 +161,15 @@ class ProxySession
     // the user explicitly opts in (ProxyIgnoreCertificateErrors ini key,
     // applied from Html5Engine.inl via SetIgnoreCertificateErrors).
     std::atomic<bool> ignoreCertificateErrors{ false };
+    // Broadcast root certificate verification (default on): when TLS
+    // fails only because the issuer chain ends at the broadcast
+    // private root (Cybertrust Japan Private Root, which Windows does
+    // not trust), the server certificate chain is verified against
+    // the officially published root/intermediate CA certificates
+    // embedded in proxy.cpp, and the request is retried once with
+    // SECURITY_FLAG_IGNORE_UNKNOWN_CA only (CN/date/revocation checks
+    // stay on). ProxyBroadcastRootCert=0 disables this.
+    std::atomic<bool> broadcastRootCert{ true };
     mutable std::mutex broadcastHeadersMutex;
     // Default User-Agent / Accept for broadcast IP requests made through
     // the proxy (BML bidirectional communication and XML-AIT retrieval).
@@ -185,6 +194,9 @@ public:
 
     void SetIgnoreCertificateErrors(bool ignore);
     bool GetIgnoreCertificateErrors() const;
+
+    void SetBroadcastRootCert(bool enable);
+    bool GetBroadcastRootCert() const;
 
     // Set the broadcast default headers. Values are trimmed and stripped
     // of CR/LF. Passing an empty string restores the built-in default.
@@ -217,8 +229,39 @@ class ProxyRequest
     ULONGLONG diagLastStageTick = 0;
     DWORD diagSecureFailureFlags = 0;
     bool diagFailureLogged = false;
+    // Broadcast-root certificate retry context. Everything needed to
+    // re-issue this request once after the server certificate chain
+    // has been verified against the embedded broadcast root. Header
+    // strings are owned copies (the caller's pointers may be gone by
+    // the time the asynchronous TLS failure arrives).
+    ProxySession* retrySession = nullptr;
+    HINTERNET retrySessionHandle = nullptr;
+    std::wstring retryUrl;
+    std::wstring retryVerb;
+    std::vector<std::pair<std::wstring, std::wstring>> retryHeaders;
+    bool certRetryAllowed = false;
     void DiagStage(const wchar_t* stage);
     void LogFailureDetail(DWORD error, const wchar_t* stage);
+    // On an INVALID_CA-only TLS failure, verify the server
+    // certificate chain against the broadcast root and, if it
+    // verifies, re-issue the request once. Returns true when the
+    // retry was started (callbacks transferred to the new request).
+    bool TryBroadcastRootRetry(DWORD error);
+    static bool StartAttempt
+    (
+        ProxySession& session,
+        HINTERNET sessionHandle,
+        const std::wstring& url,
+        const std::wstring& verb,
+        std::vector<BYTE> payload,
+        const std::vector<std::pair<std::wstring, std::wstring>>& headers,
+        std::function<void(DWORD)> errorCallback,
+        std::function<void(DWORD, LPCWSTR, LPCWSTR, size_t, BYTE*)> callback,
+        DWORD* startError,
+        const wchar_t** startStage,
+        bool ignoreUnknownCa,
+        bool allowCertRetry
+    );
     ProxyRequest
     (
         HINTERNET connect,
