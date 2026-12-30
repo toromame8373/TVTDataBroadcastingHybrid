@@ -87,7 +87,7 @@ ProxyRequest::ProxyRequest
 (
     HINTERNET connect,
     HINTERNET request,
-    std::function<void()> errorCallback,
+    std::function<void(DWORD)> errorCallback,
     std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback,
     std::vector<BYTE> payload
 ) : connect(connect), request(request), errorCallback(std::move(errorCallback)), callback(std::move(callback)), payload(std::move(payload))
@@ -104,16 +104,20 @@ void CALLBACK ProxyRequest::StaticAsyncCallback(HINTERNET hInternet, DWORD_PTR d
     }
 }
 
-void ProxyRequest::Fail()
+void ProxyRequest::Fail(DWORD error)
 {
     if (this->completed)
     {
         return;
     }
+    if (!error)
+    {
+        error = GetLastError();
+    }
     auto callback = std::exchange(errorCallback, nullptr);
     if (callback)
     {
-        callback();
+        callback(error);
     }
     Close();
 }
@@ -206,7 +210,12 @@ void ProxyRequest::AsyncCallback(HINTERNET hInternet, DWORD dwInternetStatus, LP
     }
     case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
     {
-        Fail();
+        DWORD error = 0;
+        if (lpvStatusInformation && dwStatusInformationLength >= sizeof(WINHTTP_ASYNC_RESULT))
+        {
+            error = ((WINHTTP_ASYNC_RESULT*)lpvStatusInformation)->dwError;
+        }
+        Fail(error);
         break;
     }
     }
@@ -229,7 +238,7 @@ bool ProxyRequest::RequestAsync
     LPCWSTR verb,
     std::vector<BYTE> payload,
     std::vector<std::pair<LPCWSTR, LPCWSTR>>& headers,
-    std::function<void()> errorCallback,
+    std::function<void(DWORD)> errorCallback,
     std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback
 )
 {
