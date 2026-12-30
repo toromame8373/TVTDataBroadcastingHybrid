@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include <winhttp.h>
 #include <atomic>
 #include <cwchar>
@@ -191,19 +191,19 @@ class ProxyRequest
     // The whole response is buffered before the callback is invoked;
     // streaming is not needed here.
     std::vector<BYTE> data;
-    std::function<void()> errorCallback;
+    std::function<void(DWORD)> errorCallback;
     std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback;
     std::vector<BYTE> payload;
     ProxyRequest
     (
         HINTERNET connect,
         HINTERNET request,
-        std::function<void()> errorCallback,
+        std::function<void(DWORD)> errorCallback,
         std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback,
         std::vector<BYTE> payload
     );
     static void CALLBACK StaticAsyncCallback(HINTERNET hInternet, DWORD_PTR dwContext, DWORD dwInternetStatus, LPVOID lpvStatusInformation, DWORD dwStatusInformationLength);
-    void Fail();
+    void Fail(DWORD error = 0);
     void AsyncCallback(HINTERNET hInternet, DWORD dwInternetStatus, LPVOID lpvStatusInformation, DWORD dwStatusInformationLength);
     void Close();
 public:
@@ -217,7 +217,7 @@ public:
         LPCWSTR verb,
         std::vector<BYTE> payload,
         std::vector<std::pair<LPCWSTR, LPCWSTR>>& headers,
-        std::function<void()> errorCallback,
+        std::function<void(DWORD)> errorCallback,
         std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback
     );
     ~ProxyRequest();
