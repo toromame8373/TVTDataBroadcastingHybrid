@@ -966,6 +966,19 @@ void CDataBroadcastingWV2::CreateHtml5WebView()
             }
             return S_OK;
         }).Get(), &token);
+        // レンダラープロセス失敗も残す
+        this->html5WebView->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
+            [this](ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+            RunGuarded(this->m_pApp, L"Html5ProcessFailed", [this, args]() {
+                COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+                if (args)
+                {
+                    args->get_ProcessFailedKind(&kind);
+                }
+                this->DiagLog(L"html5-nav", L"processFailed kind=" + std::to_wstring((int)kind));
+            });
+            return S_OK;
+        }).Get(), &token);
         // 新しいウィンドウは開かせない
         this->html5WebView->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
             [this](ICoreWebView2* sender, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
@@ -1025,7 +1038,20 @@ void CDataBroadcastingWV2::NavigateHtml5()
 {
     if (!this->html5WebView)
     {
+        this->DiagLog(L"html5", L"NavigateHtml5 aborted (no webView)");
         return;
+    }
+    // ここへ来た時点で明示的な起動意図がある。WebView生成中に
+    // サービス更新で立てられた停止フラグ (html5Creating中の
+    // OnServiceUpdate) が残っていると、後段のAddScript完了
+    // コールバックが無言で破棄され、Navigate自体が実行されず
+    // ナビゲーション開始・完了もJSログも残らないままになる。
+    // 世代トークンは直後にBumpし直すので、古いコールバックの
+    // 無効化は維持される。
+    if (this->html5StopRequested)
+    {
+        this->DiagLog(L"html5", L"NavigateHtml5 clearing stale stopRequested");
+        this->html5StopRequested = false;
     }
     // 用途ごとにUser-Agentを設定し直す。コントローラを再利用しても
     // Hybridcast / BS4Kの切替とHtml5UserAgentBS4K等の上書きが効く。
@@ -1061,11 +1087,25 @@ void CDataBroadcastingWV2::NavigateHtml5()
         script = std::wstring(DiagConsoleCaptureScript()) + script;
     }
     auto generation = this->BumpHtml5Generation();
-    this->html5WebView->AddScriptToExecuteOnDocumentCreated(script.c_str(), Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
+    this->DiagLog(L"html5", L"NavigateHtml5 addScript generation=" + std::to_wstring(generation));
+    HRESULT addScriptHr = this->html5WebView->AddScriptToExecuteOnDocumentCreated(script.c_str(), Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
         [this, generation](HRESULT error, LPCWSTR id) -> HRESULT {
+        this->DiagLog(L"html5", L"NavigateHtml5 addScript completed generation=" + std::to_wstring(generation)
+            + L" current=" + std::to_wstring(this->html5Generation)
+            + L" stopRequested=" + std::to_wstring(this->html5StopRequested ? 1 : 0)
+            + L" hr=0x" + [&]() { wchar_t buf[16]{}; swprintf_s(buf, L"%08X", (unsigned)error); return std::wstring(buf); }());
         if (!this->IsCurrentHtml5Generation(generation) || this->html5StopRequested)
         {
-            // 生成中に停止・差し替えされた場合は後から表示しない
+            // 生成中に停止・差し替えされた場合は後から表示しない。
+            // ただし停止要求が無いのに世代だけ進んだ場合 (サービス更新等) は、
+            // 起動意図が残っているので一度だけNavigateをやり直す。
+            // 無言破棄するとナビゲーション開始すら起きず原因が追えない。
+            if (!this->html5StopRequested && this->html5WebView && !this->html5Active
+                && !this->html5Launch.value("url", std::string()).empty())
+            {
+                this->DiagLog(L"html5", L"NavigateHtml5 retrying after generation bump");
+                this->NavigateHtml5();
+            }
             return S_OK;
         }
         if (SUCCEEDED(error) && id)
@@ -1074,14 +1114,19 @@ void CDataBroadcastingWV2::NavigateHtml5()
         }
         if (!this->html5WebView)
         {
+            this->DiagLog(L"html5", L"NavigateHtml5 aborted in callback (no webView)");
             return S_OK;
         }
         auto url = utf8StrToWString(this->html5Launch.value("url", std::string()).c_str());
         this->html5Active = true;
         this->html5KeySet = {};
-        // 履歴は消去される (STD-0013 6.1.4.4)
-        this->html5WebView->Navigate(L"about:blank");
-        this->html5WebView->Navigate(url.c_str());
+        // 履歴は消去される (STD-0013 6.1.4.4)。
+        // about:blankと本URLを連続Navigateすると本URL側が
+        // キャンセルされる環境があるため、本URLへ直接遷移する。
+        HRESULT navHr = this->html5WebView->Navigate(url.c_str());
+        this->DiagLog(L"html5-nav", L"navigate hr=0x"
+            + [&]() { wchar_t buf[16]{}; swprintf_s(buf, L"%08X", (unsigned)navHr); return std::wstring(buf); }()
+            + L" url=" + DiagStripUrl(url));
         this->html5Controller->put_IsVisible(TRUE);
         if (this->hHtml5WebViewWnd)
         {
@@ -1097,6 +1142,11 @@ void CDataBroadcastingWV2::NavigateHtml5()
         this->ResizeVideoWindow();
         return S_OK;
     }).Get());
+    if (FAILED(addScriptHr))
+    {
+        this->DiagLog(L"html5", L"NavigateHtml5 addScript start failed hr=0x"
+            + [&]() { wchar_t buf[16]{}; swprintf_s(buf, L"%08X", (unsigned)addScriptHr); return std::wstring(buf); }());
+    }
 }
 
 void CDataBroadcastingWV2::StopHtml5(bool reloadBML)
