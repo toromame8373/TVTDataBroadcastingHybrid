@@ -218,7 +218,9 @@ public:
     // headers, broadcast defaults (see ProxySession) are added.
     // On a synchronous start failure, startError/startStage (when given)
     // receive the WinHTTP error code and the stage that failed, so the
-    // caller can log why the request never started.
+    // caller can log why the request never started. On success they may
+    // still carry a non-fatal warning (e.g. a header that could not be
+    // added and was skipped, or the direct-connection fallback).
     static bool RequestAsync
     (
         ProxySession& session,
