@@ -331,6 +331,8 @@ static void SyncProxySettingsFromIni(ProxySession* session, const std::wstring& 
     }
     session->SetIgnoreCertificateErrors(
         BroadcastSettings::ParseBroadcastBool(getIni(L"ProxyIgnoreCertificateErrors", L"0"), false));
+    session->SetBroadcastRootCert(
+        BroadcastSettings::ParseBroadcastBool(getIni(L"ProxyBroadcastRootCert", L"1"), true));
     auto aitUserAgent = NormalizeUserAgentOverride(getIni(L"AitUserAgent", L""));
     if (aitUserAgent.empty())
     {
