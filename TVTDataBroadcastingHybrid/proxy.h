@@ -169,6 +169,9 @@ class ProxySession
     std::wstring aitUserAgent;
     std::wstring bmlAccept;
     std::wstring aitAccept;
+    // Diagnostic logger (Html5Debug only; the sink itself decides
+    // whether anything is written). Set once at session creation.
+    std::function<void(const std::wstring&)> diagLogger;
 public:
     HINTERNET GetSession();
     HINTERNET GetDirectSession();
@@ -176,6 +179,9 @@ public:
     ~ProxySession();
     ProxySession(const ProxySession&) = delete;
     ProxySession& operator=(const ProxySession&) = delete;
+
+    void SetDiagLogger(std::function<void(const std::wstring&)> logger);
+    std::function<void(const std::wstring&)> GetDiagLogger() const;
 
     void SetIgnoreCertificateErrors(bool ignore);
     bool GetIgnoreCertificateErrors() const;
@@ -200,6 +206,19 @@ class ProxyRequest
     std::function<void(DWORD)> errorCallback;
     std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback;
     std::vector<BYTE> payload;
+    // Diagnostics: stage timing and TLS failure detail. Only used to
+    // build a log line on failure; no certificate body or payload is
+    // ever recorded, only metadata (issuer/subject/validity/thumbprint).
+    std::function<void(const std::wstring&)> diagLogger;
+    std::wstring diagHost;
+    bool diagHttps = false;
+    ULONGLONG diagStartTick = 0;
+    const wchar_t* diagLastStage = L"created";
+    ULONGLONG diagLastStageTick = 0;
+    DWORD diagSecureFailureFlags = 0;
+    bool diagFailureLogged = false;
+    void DiagStage(const wchar_t* stage);
+    void LogFailureDetail(DWORD error, const wchar_t* stage);
     ProxyRequest
     (
         HINTERNET connect,
