@@ -152,6 +152,11 @@ namespace BroadcastSettings
 class ProxySession
 {
     HINTERNET session = nullptr;
+    // Direct (no-proxy) fallback session. With AUTOMATIC_PROXY, a WPAD
+    // autodetection failure (common on tethering / networks without a
+    // proxy) makes WinHttpSendRequest fail synchronously even though a
+    // direct connection would work, so requests retry on this session.
+    HINTERNET directSession = nullptr;
     // Certificate verification is on by default. It is only disabled when
     // the user explicitly opts in (ProxyIgnoreCertificateErrors ini key,
     // applied from Html5Engine.inl via SetIgnoreCertificateErrors).
@@ -166,6 +171,7 @@ class ProxySession
     std::wstring aitAccept;
 public:
     HINTERNET GetSession();
+    HINTERNET GetDirectSession();
     ProxySession();
     ~ProxySession();
     ProxySession(const ProxySession&) = delete;
@@ -210,6 +216,9 @@ public:
     // Asynchronous HTTP request. On completion the callback is invoked
     // on another thread. If the caller did not supply User-Agent / Accept
     // headers, broadcast defaults (see ProxySession) are added.
+    // On a synchronous start failure, startError/startStage (when given)
+    // receive the WinHTTP error code and the stage that failed, so the
+    // caller can log why the request never started.
     static bool RequestAsync
     (
         ProxySession& session,
@@ -218,7 +227,9 @@ public:
         std::vector<BYTE> payload,
         std::vector<std::pair<LPCWSTR, LPCWSTR>>& headers,
         std::function<void(DWORD)> errorCallback,
-        std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback
+        std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback,
+        DWORD* startError = nullptr,
+        const wchar_t** startStage = nullptr
     );
     ~ProxyRequest();
     ProxyRequest(const ProxyRequest&) = delete;
