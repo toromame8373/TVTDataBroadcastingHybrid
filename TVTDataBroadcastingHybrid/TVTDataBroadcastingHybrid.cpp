@@ -112,8 +112,16 @@ private:
     std::mutex queueMutex;
     std::vector<BYTE> currentBlock;
     std::queue<std::vector<BYTE>> queue;
+    // 消費済みブロックの再利用プール (100msごとの94KB確保を避ける)
+    std::vector<std::vector<BYTE>> recycled;
     std::atomic<bool> invalidate{ false };
-    std::unordered_set<WORD> pidsToExclude;
+    // WebView読み込み完了まではパケットを溜めない (溜めても捨てるだけ)。
+    // 24時間運用でデータ放送非表示時のコピーをほぼゼロにする。
+    std::atomic<bool> accepting{ false };
+    // 除外PIDはスナップショットをatomicで差し替え、TSスレッド側は
+    // パケットごとにmutexを取らない。
+    std::atomic<std::shared_ptr<const std::unordered_set<WORD>>> pidsToExclude{
+        std::make_shared<const std::unordered_set<WORD>>() };
     std::unordered_map<WORD, int> pcrPIDCandidates;
     int pcrPID = -1;
     DWORD pcr = 0;
@@ -174,12 +182,8 @@ public:
             }
         }
 
-        bool acceptPacket;
-        {
-            // std::mutexの内部はSRWLock等なので頻繁に呼んでも別に気にしなくてよい
-            std::lock_guard<std::mutex> lock(this->queueMutex);
-            acceptPacket = this->pidsToExclude.count(pid) == 0;
-        }
+        auto excludeSnapshot = this->pidsToExclude.load(std::memory_order_relaxed);
+        bool acceptPacket = !excludeSnapshot || excludeSnapshot->count(pid) == 0;
         if (acceptPacket)
         {
             this->currentBlock.insert(this->currentBlock.end(), packet, packet + this->packetSize);
@@ -216,7 +220,20 @@ public:
                 }
             }
             this->currentBlock.clear();
-            this->currentBlock.reserve(this->packetBlockSize);
+            if (this->currentBlock.capacity() < this->packetBlockSize)
+            {
+                std::lock_guard<std::mutex> lock(this->queueMutex);
+                if (!this->recycled.empty())
+                {
+                    this->currentBlock.swap(this->recycled.back());
+                    this->recycled.pop_back();
+                    this->currentBlock.clear();
+                }
+            }
+            if (this->currentBlock.capacity() < this->packetBlockSize)
+            {
+                this->currentBlock.reserve(this->packetBlockSize);
+            }
             this->lastBlockPCR = this->pcr;
             return true;
         }
@@ -247,8 +264,38 @@ public:
     // どのスレッドからも呼び出せる
     void setPIDsToExclude(std::unordered_set<WORD> pids)
     {
+        this->pidsToExclude.store(
+            std::make_shared<const std::unordered_set<WORD>>(std::move(pids)),
+            std::memory_order_relaxed);
+    }
+
+    void setAccepting(bool value)
+    {
+        this->accepting.store(value, std::memory_order_relaxed);
+        if (!value)
+        {
+            this->clear();
+        }
+    }
+
+    bool isAccepting() const
+    {
+        return this->accepting.load(std::memory_order_relaxed);
+    }
+
+    // 消費済みブロックを再利用プールへ戻す (上限4個)
+    void recycle(std::vector<BYTE>&& block)
+    {
+        if (block.capacity() < packetBlockSize)
+        {
+            return;
+        }
+        block.clear();
         std::lock_guard<std::mutex> lock(this->queueMutex);
-        this->pidsToExclude.swap(pids);
+        if (this->recycled.size() < 4)
+        {
+            this->recycled.push_back(std::move(block));
+        }
     }
 };
 
@@ -390,9 +437,18 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     // SetWindowPosで動画ウィンドウを動かしたかどうか (戻す必要がある)
     bool videoWndMoved = false;
     bool ProbeRendererBasicVideo();
+    // Html5Debugのキャッシュ。ini読み取りはタイマー (10秒ごと) と
+    // 有効化時にだけ行い、ログ呼び出しごとにファイルへ触らない。
+    std::atomic<bool> html5DebugCached{ false };
     bool Html5DebugEnabled()
     {
-        return this->GetIniItem(L"Html5Debug", 0) != 0;
+        return this->html5DebugCached.load(std::memory_order_relaxed);
+    }
+    void RefreshHtml5DebugCache()
+    {
+        bool enabled = this->GetIniItem(L"Html5Debug", 0) != 0;
+        this->html5DebugCached.store(enabled, std::memory_order_relaxed);
+        this->rootCertDiagEnabled.store(enabled, std::memory_order_relaxed);
     }
     // Html5Debug=1のときだけdebug.logへ1行記録する (日時付き)。
     // 個人情報 (カードID・クエリ文字列等) は呼び出し側で除去すること。
@@ -404,8 +460,26 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
         }
         static std::mutex logMutex;
         std::lock_guard<std::mutex> lock(logMutex);
+        // ローテーション: 8MBを超えたらdebug.log.1へ1世代だけ退避。
+        // サイズ確認は512行に1回だけ (毎行statしない)。
+        static int linesSinceSizeCheck = 0;
+        auto logPath = std::filesystem::path(this->baseDirectory) / L"debug.log";
+        if (++linesSinceSizeCheck >= 512)
+        {
+            linesSinceSizeCheck = 0;
+            std::error_code ec;
+            auto size = std::filesystem::file_size(logPath, ec);
+            if (!ec && size > 8 * 1024 * 1024)
+            {
+                auto rotated = logPath;
+                rotated += L".1";
+                std::filesystem::remove(rotated, ec);
+                ec.clear();
+                std::filesystem::rename(logPath, rotated, ec);
+            }
+        }
         FILE* f = nullptr;
-        if (!_wfopen_s(&f, (std::filesystem::path(this->baseDirectory) / L"debug.log").c_str(), L"a, ccs=UTF-8") && f)
+        if (!_wfopen_s(&f, logPath.c_str(), L"a, ccs=UTF-8") && f)
         {
             SYSTEMTIME st = {};
             GetLocalTime(&st);
@@ -725,6 +799,10 @@ class CDataBroadcastingWV2 : public TVTest::CTVTestPlugin, TVTest::CTVTestEventH
     nlohmann::json receiverSnapshot = nlohmann::json::object();
     nlohmann::json epgCache = nlohmann::json::array();
     ULONGLONG lastSnapshotTick = 0;
+    ULONGLONG lastIniRefreshTick = 0;
+    ULONGLONG lastCaptionAudioTick = 0;
+    ULONGLONG lastProxySyncTick = 0;
+    ULONGLONG lastDispatchCheckTick = 0;
     ULONGLONG lastEpgCacheTick = 0;
     int lastEpgCacheServiceId = -1;
     nlohmann::json viewingHistory = nlohmann::json::array();
@@ -1479,7 +1557,7 @@ BOOL CALLBACK CDataBroadcastingWV2::StreamCallback(BYTE* pData, void* pClientDat
             }
         }
     }
-    if (pThis->packetQueue.enqueuePacket(pData))
+    if (pThis->packetQueue.isAccepting() && pThis->packetQueue.enqueuePacket(pData))
     {
         PostMessageW(pThis->hMessageWnd, WM_APP_PACKET, 0, 0);
     }
@@ -1850,13 +1928,21 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
                     pThis->ResizeVideoWindow();
                 }
             }
-            RunGuarded(pThis->m_pApp, L"WM_TIMER/SdttNotice", [pThis]() {
-                pThis->sdttNoticeEnabled = BroadcastSettings::ParseBroadcastBool(
-                    pThis->GetIniItem(L"SdttNotice", L"1"), true);
-            });
-            RunGuarded(pThis->m_pApp, L"WM_TIMER/RootCertDiag", [pThis]() {
-                pThis->rootCertDiagEnabled = pThis->GetIniItem(L"Html5Debug", 0) != 0;
-            });
+            // ini再読み取りは10秒に1回だけ (毎秒ファイルへ触らない)
+            {
+                ULONGLONG tick = GetTickCount64();
+                if (tick - pThis->lastIniRefreshTick >= 10000)
+                {
+                    pThis->lastIniRefreshTick = tick;
+                    RunGuarded(pThis->m_pApp, L"WM_TIMER/SdttNotice", [pThis]() {
+                        pThis->sdttNoticeEnabled = BroadcastSettings::ParseBroadcastBool(
+                            pThis->GetIniItem(L"SdttNotice", L"1"), true);
+                    });
+                    RunGuarded(pThis->m_pApp, L"WM_TIMER/Html5Debug", [pThis]() {
+                        pThis->RefreshHtml5DebugCache();
+                    });
+                }
+            }
             RunGuarded(pThis->m_pApp, L"WM_TIMER/CheckDB4K", [pThis]() { pThis->CheckDB4K(); });
             RunGuarded(pThis->m_pApp, L"WM_TIMER/CheckReservations", [pThis]() { pThis->CheckReservations(); });
             RunGuarded(pThis->m_pApp, L"WM_TIMER/ApplyCaptionAudioMode", [pThis]() { pThis->ApplyCaptionAudioMode(); });
@@ -1984,6 +2070,7 @@ LRESULT CALLBACK CDataBroadcastingWV2::MessageWndProc(HWND hWnd, UINT uMsg, WPAR
                 wcscpy_s(buf + pos, size - pos, tail);
                 auto hr = pThis->webView->PostWebMessageAsJson(buf);
             }
+            pThis->packetQueue.recycle(std::move(packets.value()));
         }
         });
         break;
@@ -2781,6 +2868,7 @@ void CDataBroadcastingWV2::InitWebView2()
                 // webViewLoadedがfalseの間パケットを捨てるため、ここが
                 // 最後にあると初期送信の失敗がBML無反応に直結する。
                 this->webViewLoaded = true;
+                this->packetQueue.setAccepting(true);
                 RunGuarded(this->m_pApp, L"NavigationCompleted/UpdateCaptionState", [this]() {
                     this->UpdateCaptionState(false);
                 });
@@ -3113,6 +3201,7 @@ void CDataBroadcastingWV2::Disable(bool finalize)
     });
     this->webViewEnvironment.reset();
     this->webViewLoaded = false;
+    this->packetQueue.setAccepting(false);
     guarded(L"Disable/DeleteWebView2Profile", [this]() {
         if (this->pendingWebView2ProfileDelete)
         {
@@ -3206,7 +3295,7 @@ bool CDataBroadcastingWV2::OnPluginEnable(bool fEnable)
         }
         this->sdttNoticeEnabled = BroadcastSettings::ParseBroadcastBool(
             this->GetIniItem(L"SdttNotice", L"1"), true);
-        this->rootCertDiagEnabled = this->GetIniItem(L"Html5Debug", 0) != 0;
+        this->RefreshHtml5DebugCache();
         this->ResetRootCertDiagState();
         m_pApp->SetStreamCallback(0, StreamCallback, this);
         m_pApp->SetWindowMessageCallback(WindowMessageCallback, this);
