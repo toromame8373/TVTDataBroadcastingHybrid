@@ -271,6 +271,7 @@
       <LanguageStandard_C>stdc11</LanguageStandard_C>
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
+      <SDLCheck>false</SDLCheck>
       <AdditionalOptions>/experimental:c11atomics /WX- %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="InputDialog.cpp" />
