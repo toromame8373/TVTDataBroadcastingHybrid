@@ -788,6 +788,7 @@ declare global {
         },
         confirmIPNetwork(destination: string, confirmType: number, timeout?: number): boolean {
             const r = rpc("confirmIPNetwork", { destination, confirmType, timeout: timeout ?? 5000 });
+            log("confirmIPNetwork", destination, confirmType, r);
             return !!r;
         },
         streamEvent,
