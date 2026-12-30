@@ -481,6 +481,7 @@ void CDataBroadcastingWV2::SendHtml5Config()
             [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
             [this](const std::string& profile, const std::wstring& base) { return this->BuildUserAgent(profile, base); });
     });
+    }
     // getIRDID / getDeviceIdentifier用のID一覧 (ini + 実カード。実カード優先)
     RunGuarded(this->m_pApp, L"SendHtml5Config/StartReadCardIdAsync", [this]() {
         this->StartReadCardIdAsync();
@@ -1876,6 +1877,19 @@ static struct
 
 static bool LoadDB4K()
 {
+    // モジュールが無い環境で毎秒EnumProcessModules+全モジュールへの
+    // GetProcAddressを繰り返さない。見つからない結果は60秒キャッシュし、
+    // 見つかった場合は従来どおり毎回確認する (差し替え追従のため)。
+    static std::atomic<ULONGLONG> lastMissTick{ 0 };
+    if (!g_db4k.module)
+    {
+        ULONGLONG tick = GetTickCount64();
+        ULONGLONG last = lastMissTick.load(std::memory_order_relaxed);
+        if (last != 0 && tick - last < 60000)
+        {
+            return false;
+        }
+    }
     // TVTestが読み込んでいるBonDriverを使う (二重に読み込まない)
     HMODULE modules[] = {
         GetModuleHandleW(L"BonDriver_dantto4k.dll"),
@@ -1914,6 +1928,10 @@ static bool LoadDB4K()
         g_db4k.getFileByPath = module ? (DB4K_GetFileByPathFunc)GetProcAddress(module, "DB4K_GetFileByPath") : nullptr;
         g_db4k.getFileContentType = module ? (DB4K_GetFileContentTypeFunc)GetProcAddress(module, "DB4K_GetFileContentType") : nullptr;
         g_db4k.listFiles = module ? (DB4K_ListFilesFunc)GetProcAddress(module, "DB4K_ListFiles") : nullptr;
+    }
+    if (!module)
+    {
+        lastMissTick.store(GetTickCount64(), std::memory_order_relaxed);
     }
     return g_db4k.getApplicationInfo && g_db4k.getFileByPath;
 }
@@ -2968,7 +2986,13 @@ void CDataBroadcastingWV2::CheckReservations()
     {
         return;
     }
-    // 前段は個別分離し、どれが失敗してもdue判定は独立に実行する
+    // 前段は個別分離し、どれが失敗してもdue判定は独立に実行する。
+    // プロキシ設定同期 (ini複数読み) は30秒ごと、EDCB渡し走査は
+    // 15秒ごとに間引く。due判定自体は毎秒のまま。
+    ULONGLONG tick = GetTickCount64();
+    if (tick - this->lastProxySyncTick >= 30000)
+    {
+        this->lastProxySyncTick = tick;
     RunGuarded(this->m_pApp, L"CheckReservations/SyncProxySettings", [this]() {
         SyncProxySettingsFromIni(this->proxySession.get(), CaptureBaseUserAgent(this->webView.get()),
             [this](const wchar_t* key, const wchar_t* def) { return this->GetIniItem(key, def); },
@@ -2985,9 +3009,13 @@ void CDataBroadcastingWV2::CheckReservations()
     });
     // 録画予約は開始を待たず、確定した時点でEDCBへ渡す。
     // シリーズ予約も次回が確定するたびにここで渡される。
-    RunGuarded(this->m_pApp, L"CheckReservations/DispatchRecordReservationsToEdcb", [this]() {
-        this->DispatchRecordReservationsToEdcb();
-    });
+    if (tick - this->lastDispatchCheckTick >= 15000)
+    {
+        this->lastDispatchCheckTick = tick;
+        RunGuarded(this->m_pApp, L"CheckReservations/DispatchRecordReservationsToEdcb", [this]() {
+            this->DispatchRecordReservationsToEdcb();
+        });
+    }
     auto now = UnixMillisNow();
     std::vector<nlohmann::json> due;
     bool changed = false;
@@ -3118,6 +3146,13 @@ void CDataBroadcastingWV2::CheckReservations()
 // 実際の字幕選択はブラウザ側の字幕描画に委ねる。
 void CDataBroadcastingWV2::ApplyCaptionAudioMode()
 {
+    // 番組単位で一度だけの処理なので5秒に1回で十分 (ini読みも間引く)
+    ULONGLONG tick = GetTickCount64();
+    if (tick - this->lastCaptionAudioTick < 5000)
+    {
+        return;
+    }
+    this->lastCaptionAudioTick = tick;
     auto configured = BroadcastSettings::TrimBroadcastSetting(this->GetIniItem(L"CaptionAudioMode", L""));
     if (configured.empty() || !this->currentService.ServiceID)
     {
@@ -3816,14 +3851,16 @@ void CDataBroadcastingWV2::RefreshReceiverSnapshot(bool forceEpgCache)
 {
     try
     {
-    // ini ReceiverSnapshot=0 で受信機スナップショット更新を止められる (切り分け用)
-    if (!this->GetIniItem(L"ReceiverSnapshot", 1))
-    {
-        return;
-    }
     ULONGLONG tick = GetTickCount64();
     if (!forceEpgCache && tick - this->lastSnapshotTick < 5000)
     {
+        return;
+    }
+    // ini ReceiverSnapshot=0 で受信機スナップショット更新を止められる (切り分け用)
+    if (!this->GetIniItem(L"ReceiverSnapshot", 1))
+    {
+        // 無効時も5秒間隔でしかiniを見ない
+        this->lastSnapshotTick = tick;
         return;
     }
     // lastSnapshotTickは更新成功後に立てる (失敗時は次回再試行)
