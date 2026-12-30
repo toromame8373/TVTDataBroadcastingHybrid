@@ -239,12 +239,25 @@ bool ProxyRequest::RequestAsync
     std::vector<BYTE> payload,
     std::vector<std::pair<LPCWSTR, LPCWSTR>>& headers,
     std::function<void(DWORD)> errorCallback,
-    std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback
+    std::function<void(DWORD statusCode, LPCWSTR statusCodeText, LPCWSTR headers, size_t contentLength, BYTE* content)> callback,
+    DWORD* startError,
+    const wchar_t** startStage
 )
 {
-    if (!url || !verb || !session.GetSession())
+    auto attempt = [&](HINTERNET sessionHandle, std::vector<BYTE> attemptPayload,
+        std::function<void(DWORD)> attemptErrorCallback,
+        std::function<void(DWORD, LPCWSTR, LPCWSTR, size_t, BYTE*)> attemptCallback,
+        DWORD* attemptError, const wchar_t** attemptStage) -> bool
     {
+    auto fail = [attemptError, attemptStage](const wchar_t* stage) {
+        if (attemptError) { *attemptError = GetLastError(); }
+        if (attemptStage) { *attemptStage = stage; }
         return false;
+    };
+    if (!url || !verb || !sessionHandle)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return fail(L"arguments");
     }
     URL_COMPONENTSW components = { sizeof(URL_COMPONENTSW) };
     components.dwHostNameLength = 1;
@@ -252,7 +265,7 @@ bool ProxyRequest::RequestAsync
     components.dwExtraInfoLength = 1;
     if (!WinHttpCrackUrl(url, 0, 0, &components))
     {
-        return false;
+        return fail(L"crack-url");
     }
     std::wstring hostName(components.lpszHostName, components.lpszHostName + components.dwHostNameLength);
     std::wstring urlPath(components.lpszUrlPath, components.lpszUrlPath + components.dwUrlPathLength);
@@ -271,20 +284,22 @@ bool ProxyRequest::RequestAsync
         }
         urlPath += extraInfo;
     }
-    auto connect = WinHttpConnect(session.GetSession(), hostName.c_str(), components.nPort, 0);
+    auto connect = WinHttpConnect(sessionHandle, hostName.c_str(), components.nPort, 0);
     if (!connect)
     {
-        return false;
+        return fail(L"connect-handle");
     }
     LPCWSTR acceptTypes[] = { L"*/*", nullptr };
     bool https = components.nScheme == INTERNET_SCHEME_HTTPS;
     auto request = WinHttpOpenRequest(connect, verb, urlPath.c_str(), nullptr, WINHTTP_NO_REFERER, acceptTypes, https ? WINHTTP_FLAG_SECURE : 0);
     if (!request)
     {
+        auto error = GetLastError();
         WinHttpCloseHandle(connect);
-        return false;
+        SetLastError(error);
+        return fail(L"open-request");
     }
-    std::unique_ptr<ProxyRequest> preq(new ProxyRequest(connect, request, std::move(errorCallback), std::move(callback), std::move(payload)));
+    std::unique_ptr<ProxyRequest> preq(new ProxyRequest(connect, request, std::move(attemptErrorCallback), std::move(attemptCallback), std::move(attemptPayload)));
     // 証明書検証は既定で有効。iniで明示的に許可された場合
     // (ProxyIgnoreCertificateErrors=1) のみ検証を無効化する
     if (https && session.GetIgnoreCertificateErrors())
@@ -292,12 +307,12 @@ bool ProxyRequest::RequestAsync
         DWORD securityFlags = SECURITY_FLAG_IGNORE_ALL_CERT_ERRORS;
         if (!WinHttpSetOption(request, WINHTTP_OPTION_SECURITY_FLAGS, &securityFlags, sizeof(securityFlags)))
         {
-            return false;
+            return fail(L"security-flags");
         }
     }
     if (WinHttpSetStatusCallback(request, StaticAsyncCallback, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
     {
-        return false;
+        return fail(L"status-callback");
     }
     // BML双方向通信・XML-AITプル取得向けにUser-AgentとAcceptを付ける。
     // 呼び出し側が指定済みの場合はそちらを優先する。
@@ -309,7 +324,7 @@ bool ProxyRequest::RequestAsync
             auto headerLine = L"User-Agent: " + broadcastHeaders.first;
             if (!WinHttpAddRequestHeaders(request, headerLine.data(), (DWORD)headerLine.size(), WINHTTP_ADDREQ_FLAG_REPLACE))
             {
-                return false;
+                return fail(L"add-broadcast-header");
             }
         }
         if (!HasHeader(headers, L"Accept"))
@@ -317,7 +332,7 @@ bool ProxyRequest::RequestAsync
             auto headerLine = L"Accept: " + broadcastHeaders.second;
             if (!WinHttpAddRequestHeaders(request, headerLine.data(), (DWORD)headerLine.size(), WINHTTP_ADDREQ_FLAG_REPLACE))
             {
-                return false;
+                return fail(L"add-broadcast-header");
             }
         }
     }
@@ -337,26 +352,59 @@ bool ProxyRequest::RequestAsync
         }
         if (!WinHttpAddRequestHeaders(request, headerLine.data(), (DWORD)headerLine.size(), WINHTTP_ADDREQ_FLAG_ADD))
         {
-            return false;
+            return fail(L"add-header");
         }
     }
     auto payloadSize = preq->payload.size();
     if (payloadSize > std::numeric_limits<DWORD>::max())
     {
-        return false;
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return fail(L"payload-size");
     }
-    WCHAR additionalHeader[100] = {};
-    if (payloadSize != 0)
+    // The whole payload is already buffered, so pass its real total
+    // length and let WinHTTP emit Content-Length itself. The previous
+    // WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH switched the request to
+    // chunked transfer encoding while a manual Content-Length header
+    // was also present; that combination makes WinHttpSendRequest
+    // fail synchronously for POSTs with a body (e.g. beacons).
+    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+        payloadSize == 0 ? WINHTTP_NO_REQUEST_DATA : preq->payload.data(),
+        (DWORD)payloadSize, (DWORD)payloadSize, (DWORD_PTR)preq.get()))
     {
-        swprintf_s(additionalHeader, L"Content-Length: %zu", payloadSize);
-    }
-    if (!WinHttpSendRequest(request, payloadSize == 0 ? WINHTTP_NO_ADDITIONAL_HEADERS : additionalHeader, -1, payloadSize == 0 ? WINHTTP_NO_REQUEST_DATA : preq->payload.data(), (DWORD)payloadSize, WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH, (DWORD_PTR)preq.get()))
-    {
-        return false;
+        return fail(L"send-request");
     }
     // AsyncCallback中でdelete thisされる
     preq.release();
     return true;
+    };
+    DWORD firstError = 0;
+    const wchar_t* firstStage = L"";
+    if (attempt(session.GetSession(), payload, errorCallback, callback, &firstError, &firstStage))
+    {
+        return true;
+    }
+    // Retry once without proxy autodetection. On tethering and other
+    // networks without a WPAD proxy, AUTOMATIC_PROXY can fail the send
+    // synchronously (ERROR_WINHTTP_AUTODETECTION_FAILED etc.) while a
+    // direct connection works fine.
+    auto direct = session.GetDirectSession();
+    if (direct && direct != session.GetSession())
+    {
+        DWORD retryError = 0;
+        const wchar_t* retryStage = L"";
+        if (attempt(direct, std::move(payload), std::move(errorCallback), std::move(callback), &retryError, &retryStage))
+        {
+            if (startError) { *startError = firstError; }
+            if (startStage) { *startStage = L"proxy-autodetect-fallback-direct"; }
+            return true;
+        }
+        if (startError) { *startError = retryError; }
+        if (startStage) { *startStage = retryStage; }
+        return false;
+    }
+    if (startError) { *startError = firstError; }
+    if (startStage) { *startStage = firstStage; }
+    return false;
 }
 
 ProxyRequest::~ProxyRequest()
@@ -374,10 +422,24 @@ ProxyRequest::~ProxyRequest()
 ProxySession::ProxySession()
 {
     this->session = WinHttpOpen(nullptr, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    this->directSession = WinHttpOpen(nullptr, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    // Tethering links can be slow to resolve/connect; give the phases
+    // explicit, generous timeouts instead of the defaults.
+    for (auto handle : { this->session, this->directSession })
+    {
+        if (handle)
+        {
+            WinHttpSetTimeouts(handle, 10000, 15000, 30000, 30000);
+        }
+    }
 }
 
 ProxySession::~ProxySession()
 {
+    if (this->directSession)
+    {
+        WinHttpCloseHandle(this->directSession);
+    }
     if (this->session)
     {
         WinHttpCloseHandle(this->session);
@@ -387,6 +449,11 @@ ProxySession::~ProxySession()
 HINTERNET ProxySession::GetSession()
 {
     return this->session;
+}
+
+HINTERNET ProxySession::GetDirectSession()
+{
+    return this->directSession;
 }
 
 void ProxySession::SetIgnoreCertificateErrors(bool ignore)
